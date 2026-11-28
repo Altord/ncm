@@ -156,16 +156,24 @@ def main():
         if before != baseline[key]['reconstructed']: raise SystemExit(f'Baseline reconstruction differs: {key}')
         selected_codes = codes
         selected = before
+        selected_offset = 0
         old_errors = int(errors[0]); new_errors = old_errors
         current_ce = float(ce[0]); accepted = 0
         if initial is not None:
             if key not in initial: raise SystemExit(f'Initial search missing: {key}')
             selected_codes = initial_codes[key]['indices'].to(device).long().unsqueeze(0)
             if 'valid_length' in initial_codes[key] and int(initial_codes[key]['valid_length']) != int(mask.sum()): raise SystemExit('Initial valid length differs')
+            selected_offset = int(initial_codes[key].get('offset', 0))
+            if selected_offset < 0 or selected_offset + int(mask.sum()) > context: raise SystemExit('Invalid initial offset')
+            if selected_offset:
+                n_valid = int(mask.sum())
+                shifted = torch.full_like(x, pad); shifted[:, selected_offset:selected_offset+n_valid] = x[:, :n_valid]
+                shifted_mask = torch.zeros_like(mask); shifted_mask[:, selected_offset:selected_offset+n_valid] = True
+                x, mask = shifted, shifted_mask
             with torch.no_grad():
                 initial_logits = model.decode(selected_codes)
                 initial_errors, initial_ce = score(initial_logits, x, mask)
-                selected = visible_text(tok, initial_logits[0].argmax(-1).tolist(), eos, pad)
+                selected = visible_text(tok, initial_logits[0].argmax(-1)[selected_offset:].tolist(), eos, pad)
             saved_errors = initial[key].get('selected_errors', initial[key].get('selected_token_errors'))
             if selected != initial[key]['selected'] or int(initial_errors[0]) != saved_errors:
                 raise SystemExit(f'Initial search index round trip differs: {key}')
@@ -188,14 +196,14 @@ def main():
                 best = order[0]
                 if not is_improvement(trial_errors[best], trial_ce[best], new_errors, current_ce): break
                 selected_codes = trial_codes[best:best+1]
-                selected = visible_text(tok, model.decode(selected_codes)[0].argmax(-1).tolist(), eos, pad)
+                selected = visible_text(tok, model.decode(selected_codes)[0].argmax(-1)[selected_offset:].tolist(), eos, pad)
                 new_errors, current_ce = int(trial_errors[best]), float(trial_ce[best])
                 accepted += 1
         accepted_total += accepted
         # This representation is the complete discrete code stream, requiring no target at decode.
         output.append({'id': key, 'baseline_exact': before == target, 'selected_exact': selected == target,
                        'baseline_token_errors': old_errors, 'selected_token_errors': new_errors,
-                       'selected': selected, 'accepted_changes': accepted, 'codes': selected_codes[0].tolist()})
+                       'selected': selected, 'accepted_changes': accepted, 'offset': selected_offset, 'codes': selected_codes[0].tolist()})
         if i % 16 == 0 or i == len(rows): print(f'Processed {i}/{len(rows)}; proposals evaluated={attempts}', flush=True)
     summary = {'examples': len(output), 'baseline_exact': sum(r['baseline_exact'] for r in output),
                'selected_exact': sum(r['selected_exact'] for r in output),
