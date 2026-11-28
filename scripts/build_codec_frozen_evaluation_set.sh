@@ -40,7 +40,7 @@ fetch_repo() {
 }
 fetch_repo sample https://github.com/godotmancer/SampleGodotCSharpProject.git 84452a0bb15818e88e5f67a740bf00f05e61b6f5
 fetch_repo voidquest https://github.com/alex-pyslar/VoidQuest.git 348c43347722648f31e63e2a377c60b8f7907e67
-fetch_repo godotgame https://github.com/chickensoft-games/GodotGame.git 93392ee8919568812e80127aef4bbf37163f2818
+fetch_repo godotgame https://github.com/chickensoft-games/GodotGame.git 93392ee8919568812e80127aef8ebf37163f2818
 fetch_repo zombies https://github.com/Valks-Games/zombies.git 48e69b85f0802e25d309fee980c42ebfbfa4956c
 .venv/bin/python -m evaluation.build_fresh_codec_methods --root "$ROOT" --reference-config "$REF/config.yaml" --comparison-config "$WIDE/config.yaml" \
  --method-train "$METHODS/train.jsonl" --method-validation "$METHODS/validation.jsonl" --stress examples/godot_csharp_generator_pilot/codec_compile_stress.jsonl \
