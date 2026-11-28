@@ -13,17 +13,26 @@ for f in "$REF/config.yaml" "$WIDE/config.yaml" "$METHODS/train.jsonl" "$METHODS
  "$BASE/codec-fresh-godot-holdout/methods.jsonl" "$BASE/codec-diverse-5k-fresh-holdout/methods.jsonl" "$BASE/codec-diverse-training-data/methods.jsonl"; do
  [ -f "$f" ] || { echo "Missing: $f" >&2; exit 1; }
 done
-for f in "$ROOT" "$OUT/methods.jsonl" "$OUT/methods.manifest.json"; do
+for f in "$OUT/methods.jsonl" "$OUT/methods.manifest.json"; do
  [ ! -e "$f" ] || { echo "Existing output: $f; stopping to preserve it." >&2; exit 1; }
 done
 .venv/bin/python evaluation/test_build_fresh_codec_methods_integration.py
 mkdir -p "$ROOT" "$OUT"
 fetch_repo() {
  local name="$1" url="$2" commit="$3" path="$ROOT/$1"
- mkdir -p "$path"
- git -C "$path" init -q
- git -C "$path" remote add origin "$url"
- git -C "$path" -c protocol.version=2 fetch --depth 1 --filter=blob:none origin "$commit"
+ if [ -d "$path/.git" ]; then
+  [ "$(git -C "$path" remote get-url origin)" = "$url" ] || { echo "Unexpected remote: $path" >&2; exit 1; }
+  if [ "$(git -C "$path" rev-parse HEAD 2>/dev/null || true)" = "$commit" ]; then return; fi
+ elif [ -e "$path" ]; then
+  echo "Unexpected existing directory: $path" >&2; exit 1
+ else
+  mkdir -p "$path"
+  git -C "$path" init -q
+  git -C "$path" remote add origin "$url"
+ fi
+ # Fetching a named ref is supported by servers that reject direct SHA fetches.
+ git -C "$path" -c protocol.version=2 fetch --depth 1 origin HEAD
+ [ "$(git -C "$path" rev-parse FETCH_HEAD)" = "$commit" ] || { echo "Remote HEAD changed; refusing unpinned data: $path" >&2; exit 1; }
  git -C "$path" sparse-checkout init --no-cone
  git -C "$path" sparse-checkout set --no-cone '/*.cs' '**/*.cs' '/LICENSE*' '/README*'
  git -C "$path" checkout --detach FETCH_HEAD
