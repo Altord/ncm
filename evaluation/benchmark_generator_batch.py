@@ -15,6 +15,8 @@ from omegaconf import OmegaConf
 from models.vqvae import VQVAE
 from models.next_concept import NextConceptTransformer
 from training.engine import autocast_context
+from training.data import encode_text, load_base_tokenizer, sha256_file
+from evaluation.ensemble_codec_methods import load_rows
 
 
 def main():
@@ -27,10 +29,14 @@ def main():
     p.add_argument('--batch-size', type=int, default=1)
     p.add_argument('--predict-level0', action='store_true',
                    help='Include prompt-conditioned level-0 prediction and loss')
+    p.add_argument('--optimized-targets', help='Saved known-input optimized VQ streams')
+    p.add_argument('--source-input', help='Original JSONL with prompts for the optimized streams')
     p.add_argument('--output', required=True)
     args = p.parse_args()
     if args.batch_size < 1:
         p.error('batch size must be positive')
+    if bool(args.optimized_targets) != bool(args.source_input):
+        p.error('optimized-targets and source-input must be supplied together')
     dev = torch.device(args.device)
     if dev.type == 'cuda' and not torch.cuda.is_available():
         raise SystemExit('GPU unavailable; no benchmark was run')
@@ -82,14 +88,46 @@ def main():
         optim = torch.optim.AdamW(model.parameters(), lr=0.0003)
         mark('construct synthetic batch')
         with torch.no_grad():
-            codes = torch.cat([torch.randint(v, (args.batch_size, n), device=dev)
-                               for n, v in zip(levels, vocabs)], dim=1)
-            prefix = torch.randint(int(codec.in_vocab_size),
-                                   (args.batch_size, int(model_cfg.prefix_len)), device=dev)
+            if args.optimized_targets:
+                target_path = Path(args.optimized_targets)
+                metadata = json.loads(target_path.with_suffix('.report.json').read_text(encoding='utf-8'))
+                if metadata['input_sha256'] != sha256_file(args.source_input) or metadata['codec_sha256'] != sha256_file(args.checkpoint):
+                    raise ValueError('Optimized target input or codec provenance differs')
+                targets, source = load_rows(args.optimized_targets), load_rows(args.source_input)
+                if targets.keys() != source.keys(): raise ValueError('Optimized target IDs differ')
+                eligible = [key for key, row in targets.items() if int(row.get('offset', 0)) == 0]
+                if len(eligible) < args.batch_size: raise ValueError('Not enough zero-offset examples')
+                chosen = eligible[:args.batch_size]; tokenizer = load_base_tokenizer(cfg.tokenizer)
+                codes = torch.tensor([targets[key]['codes'] for key in chosen], device=dev, dtype=torch.long)
+                if codes.shape[1] != sum(levels): raise ValueError('Wrong optimized code count')
+                start_level = 0
+                for n, v in zip(levels, vocabs):
+                    part = codes[:, start_level:start_level+n]
+                    if (part < 0).any() or (part >= v).any(): raise ValueError('Optimized code index out of range')
+                    start_level += n
+                prompts = [encode_text(tokenizer, str(source[key].get('prompt', '')), False)[:int(model_cfg.prefix_len)] for key in chosen]
+                prefix = torch.zeros((args.batch_size, int(model_cfg.prefix_len)), device=dev, dtype=torch.long)
+                prefix_pad_mask = torch.ones_like(prefix, dtype=torch.bool)
+                for i, ids in enumerate(prompts):
+                    if ids:
+                        prefix[i, :len(ids)] = torch.tensor(ids, device=dev)
+                        prefix_pad_mask[i, :len(ids)] = False
+                report['target_type'] = 'saved optimized VQ streams with zero offset'
+                report['target_input_sha256'] = sha256_file(args.source_input)
+                report['target_stream_sha256'] = sha256_file(args.optimized_targets)
+                report['nonzero_offset_examples_excluded'] = len(targets) - len(eligible)
+                report['note'] = ('One generator optimizer step with real optimized target indices and synthetic signature prompts; '
+                                  'randomly initialized generator, no quality or learning assessment. Nonzero offsets excluded; '
+                                  'prompts truncated to pilot prefix length; known-target codec, no generation.')
+            else:
+                codes = torch.cat([torch.randint(v, (args.batch_size, n), device=dev)
+                                   for n, v in zip(levels, vocabs)], dim=1)
+                prefix = torch.randint(int(codec.in_vocab_size),
+                                       (args.batch_size, int(model_cfg.prefix_len)), device=dev)
+                prefix_pad_mask = torch.zeros_like(prefix, dtype=torch.bool)
             target_vecs = codec.vq.idx_to_ncm_input(codes)
             inputs = torch.cat([codec.encoder.wte(prefix), target_vecs], dim=1)
             labels = codes if args.predict_level0 else codes[:, levels[0]:]
-            prefix_pad_mask = torch.zeros_like(prefix, dtype=torch.bool)
         if dev.type == 'cuda':
             torch.cuda.synchronize(dev)
         step_start = time.perf_counter()
