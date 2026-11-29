@@ -12,15 +12,52 @@ from training.data import encode_text,fixed_sequence,load_base_tokenizer,sha256_
 from training.engine import seed_all
 
 
+def teacher_code_margin(vq, z, teacher_idx, chosen_levels):
+    """Teacher-forced residuals; favor each teacher code over its nearest rival."""
+    batch, length, channels = z.shape
+    remainder = z.float()
+    offset = 0
+    losses = []
+    for level_index, level in enumerate(vq.levels):
+        ids = teacher_idx[:, offset:offset + level]
+        offset += level
+        embedding = vq.embeddings[level_index]
+        if level_index in chosen_levels:
+            current = (vq._down_for_quant(remainder, level_index, level)
+                       if level_index != len(vq.levels) - 1 else remainder)
+            flat = current.reshape(-1, channels)
+            wanted = ids.reshape(-1)
+            with torch.no_grad():
+                distances = vq._distances(flat.detach(), embedding.weight.detach())
+                distances.scatter_(1, wanted[:, None], float('inf'))
+                rival = distances.argmin(dim=1)
+            wanted_vec = embedding(wanted).detach()
+            rival_vec = embedding(rival).detach()
+            wanted_distance = (flat - wanted_vec).square().mean(dim=-1)
+            rival_distance = (flat - rival_vec).square().mean(dim=-1)
+            losses.append(torch.relu(0.01 + wanted_distance - rival_distance).mean())
+        with torch.no_grad():
+            quantized = embedding(ids)
+            if level_index != len(vq.levels) - 1:
+                quantized = vq._up_to_full(quantized, level_index, length)
+            quantized = vq._apply_quant_resi(quantized, level_index)
+        remainder = remainder - quantized.detach()
+    if not losses:
+        raise ValueError('No levels selected')
+    return torch.stack(losses).mean()
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for n in ('config','checkpoint','train','teacher','validation','output'): p.add_argument('--'+n,required=True)
     p.add_argument('--weight',type=float,required=True); p.add_argument('--steps',type=int,default=500)
     p.add_argument('--batch-size',type=int,default=8); p.add_argument('--lr',type=float,default=1e-5)
     p.add_argument('--validate-every',type=int,default=250); p.add_argument('--seed',type=int,default=42); p.add_argument('--device',default='cuda')
+    p.add_argument('--objective', choices=('latent', 'code_margin'), default='latent')
+    p.add_argument('--margin-levels', type=int, default=8)
     args=p.parse_args(); out=Path(args.output); report=out.with_suffix('.report.json')
     if out.exists() or report.exists(): raise SystemExit('Output exists')
-    if args.weight<0 or min(args.steps,args.batch_size,args.validate_every)<1 or args.lr<=0: p.error('Invalid arguments')
+    if args.weight<0 or min(args.steps,args.batch_size,args.validate_every,args.margin_levels)<1 or args.lr<=0: p.error('Invalid arguments')
     train,teacher,val=(load_rows(p) for p in (args.train,args.teacher,args.validation))
     meta=json.loads(Path(args.teacher).with_suffix('.report.json').read_text())
     codes_path=Path(args.teacher).with_suffix('.codes.pt')
@@ -76,20 +113,26 @@ def main():
         loss=(ce*mask).sum()/mask.sum().clamp_min(1)
         if args.weight:
             teacher_idx=torch.stack([codes[r[0]]['indices'] for r in batch]).to(device).long()
-            with torch.no_grad(): target=model.vq.idx_to_z_q(teacher_idx)
-            loss=loss+args.weight*F.mse_loss(z.float(),target.float())
+            if args.objective == 'latent':
+                with torch.no_grad(): target=model.vq.idx_to_z_q(teacher_idx)
+                auxiliary=F.mse_loss(z.float(),target.float())
+            else:
+                count=min(args.margin_levels,len(model.vq.levels))
+                chosen={(step*count+i)%len(model.vq.levels) for i in range(count)}
+                auxiliary=teacher_code_margin(model.vq,z,teacher_idx,chosen)
+            loss=loss+args.weight*auxiliary
         if not torch.isfinite(loss): raise RuntimeError('Nonfinite training loss')
         loss.backward(); torch.nn.utils.clip_grad_norm_(model.encoder.parameters(),1.0); opt.step()
         if step%args.validate_every==0 or step==args.steps:
             metrics=validate(); print(json.dumps({'step':step,'loss':float(loss.detach()),'validation':metrics,'seconds':time.perf_counter()-started}),flush=True)
             if (metrics['exact_text'],metrics['correct_tokens'])>(best['exact_text'],best['correct_tokens']):
                 best,best_step=metrics,step; save(best,best_step)
-    summary={'weight':args.weight,'selected_step':best_step,'initial':initial,'selected':best,'seconds':time.perf_counter()-started,
+    summary={'weight':args.weight,'objective':args.objective,'margin_levels':args.margin_levels,'selected_step':best_step,'initial':initial,'selected':best,'seconds':time.perf_counter()-started,
              'train_sha256':sha256_file(args.train),'teacher_sha256':sha256_file(args.teacher),'validation_sha256':sha256_file(args.validation),
              'base_sha256':sha256_file(args.checkpoint),'output_sha256':sha256_file(out),
              'peak_allocated_gib':torch.cuda.max_memory_allocated(device)/1024**3 if device.type=='cuda' else None,
-             'scope':'Frozen codebooks and decoder; encoder-only CE with optional searched-quantized-latent MSE. Development targets select checkpoint.',
-             'limitations':'One seed and bounded training subset; MSE alignment does not ensure matching discrete teacher indices. Not generation.'}
+             'scope':'Frozen codebooks and decoder; encoder-only CE with optional searched-latent MSE or teacher-forced code margin. Development targets select checkpoint.',
+             'limitations':'One seed and bounded training subset; teacher-forced margin does not ensure matching discrete teacher indices at free-running encoding. Not generation.'}
     with report.open('x',encoding='utf-8') as f: json.dump(summary,f,indent=2); f.write('\n')
     print(json.dumps(summary,indent=2),flush=True)
 
