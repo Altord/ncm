@@ -86,7 +86,7 @@ def main():
         model = NextConceptTransformer(vqvae_local=codec, config=model_cfg)
         model.to(dev).train()
         optim = torch.optim.AdamW(model.parameters(), lr=0.0003)
-        mark('construct synthetic batch')
+        mark('construct optimized batch' if args.optimized_targets else 'construct synthetic batch')
         with torch.no_grad():
             if args.optimized_targets:
                 target_path = Path(args.optimized_targets)
