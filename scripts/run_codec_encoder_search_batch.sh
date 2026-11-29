@@ -20,6 +20,7 @@ fi
 mkdir -p "$OUT"
 export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 PYTHONUNBUFFERED=1
 .venv/bin/python -m evaluation.test_select_searched_encoder_candidate
+.venv/bin/python -m evaluation.test_searched_encoder_gradients
 .venv/bin/python evaluation/test_codec_index_search.py
 .venv/bin/python - "$MODEL/config.yaml" "$CONTROL" "$DEV/methods.jsonl" "$DEV/latent512.jsonl" "$OUT/plan.json" <<'PY'
 import json,subprocess,sys
@@ -34,6 +35,7 @@ if sha256_file(ckpt)!='8dea692d4858554272473a3bbbb6d46df027170f416b5b632424cd5b3
 plan={'git_commit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
       'config_sha256':sha256_file(cfg),'checkpoint_sha256':sha256_file(ckpt),'development_sha256':sha256_file(dev),'optimized_sha256':sha256_file(search),
       'training_examples':512,'teacher_stochastic_proposals':4,'teacher_temperature':.05,'teacher_top_k':2,
+      'teacher_gradient_levels':'all','teacher_gradient_budget':16,'teacher_gradient_rounds':2,
       'encoder_steps':500,'encoder_batch_size':8,'encoder_lr':1e-5,'seed':42,'alignment_weights':[0,.1,.5],
       'promotion':'Control needs >=2 additional exact methods vs frozen baseline, no token regression. Aligned candidate needs >=2 exact vs both baseline and control, no token regression against either.',
       'confirmation':'Three separately pinned public C# projects; only evaluated if a candidate passes the development gate.',
@@ -67,15 +69,23 @@ run_stage training_subset "$OUT/train.jsonl" "$OUT/train.manifest.json" -- .venv
  --config "$MODEL/config.yaml" --output "$OUT/train.jsonl" --limit 512
 run_stage teacher_baseline "$OUT/train-baseline.jsonl" "$OUT/train-baseline.report.json" -- .venv/bin/python evaluation/godot_csharp_codec_eval.py \
  --config "$MODEL/config.yaml" --checkpoint "$CONTROL" --input "$OUT/train.jsonl" --text-key target --batch-size 8 --output "$OUT/train-baseline.jsonl"
-run_stage teacher_search "$OUT/teacher.jsonl" "$OUT/teacher.report.json" "$OUT/teacher.codes.pt" -- .venv/bin/python -m evaluation.codec_stochastic_index_search \
- --config "$MODEL/config.yaml" --checkpoint "$CONTROL" --input "$OUT/train.jsonl" --baseline "$OUT/train-baseline.jsonl" --output "$OUT/teacher.jsonl" \
+run_stage teacher_proposals "$OUT/teacher-proposal.jsonl" "$OUT/teacher-proposal.report.json" "$OUT/teacher-proposal.codes.pt" -- .venv/bin/python -m evaluation.codec_stochastic_index_search \
+ --config "$MODEL/config.yaml" --checkpoint "$CONTROL" --input "$OUT/train.jsonl" --baseline "$OUT/train-baseline.jsonl" --output "$OUT/teacher-proposal.jsonl" \
  --batch-size 4 --samples 4 --temperature .05 --top-k 2 --seed 42 --device cuda
+run_stage teacher_refinement "$OUT/teacher-refined.jsonl" "$OUT/teacher-refined.report.json" -- .venv/bin/python -m evaluation.codec_index_search \
+ --config "$MODEL/config.yaml" --checkpoint "$CONTROL" --input "$OUT/train.jsonl" --baseline "$OUT/train-baseline.jsonl" \
+ --initial-search "$OUT/teacher-proposal.jsonl" --output "$OUT/teacher-refined.jsonl" --max-examples 512 --budget 16 --rounds 2 --all-levels --device cuda
+run_stage teacher_export "$OUT/teacher.jsonl" "$OUT/teacher.report.json" "$OUT/teacher.codes.pt" -- .venv/bin/python -m evaluation.export_searched_training_teacher \
+ --config "$MODEL/config.yaml" --checkpoint "$CONTROL" --input "$OUT/train.jsonl" --search "$OUT/teacher-refined.jsonl" --output "$OUT/teacher.jsonl" --device cuda
 for spec in control:0 aligned01:.1 aligned05:.5; do
  IFS=: read -r name weight <<< "$spec"
  run_stage "train-$name" "$OUT/$name.pt" "$OUT/$name.report.json" -- .venv/bin/python -m training.train_searched_code_encoder \
   --config "$MODEL/config.yaml" --checkpoint "$CONTROL" --train "$OUT/train.jsonl" --teacher "$OUT/teacher.jsonl" --validation "$DEV/methods.jsonl" \
   --output "$OUT/$name.pt" --weight "$weight" --steps 500 --validate-every 250 --batch-size 8 --lr .00001 --seed 42 --device cuda
 done
+run_stage eval-baseline "$OUT/baseline-dev.jsonl" "$OUT/baseline-dev.report.json" -- .venv/bin/python evaluation/godot_csharp_codec_eval.py \
+ --config "$MODEL/config.yaml" --checkpoint "$CONTROL" --input "$DEV/methods.jsonl" --text-key target --code-only \
+ --exact-residual --measure-packed --batch-size 8 --output "$OUT/baseline-dev.jsonl"
 for name in control aligned01 aligned05; do
  run_stage "eval-$name" "$OUT/$name-dev.jsonl" "$OUT/$name-dev.report.json" -- .venv/bin/python evaluation/godot_csharp_codec_eval.py \
   --config "$MODEL/config.yaml" --checkpoint "$OUT/$name.pt" --input "$DEV/methods.jsonl" --text-key target --code-only \
@@ -99,11 +109,13 @@ fi
 .venv/bin/python - "$OUT" <<'PY'
 import json,sys
 from pathlib import Path
-root=Path(sys.argv[1]); diag=json.loads((root/'diagnostic.json').read_text()); teacher=json.loads((root/'teacher.report.json').read_text()); promotion=json.loads((root/'promotion.json').read_text())
+root=Path(sys.argv[1]); diag=json.loads((root/'diagnostic.json').read_text()); teacher=json.loads((root/'teacher-refined.report.json').read_text()); promotion=json.loads((root/'promotion.json').read_text())
 summary={'diagnostic':{k:diag[k] for k in ('examples','failures','token_errors','methods_by_region','ranks_at_most')},
  'teacher':{k:teacher[k] for k in ('examples','baseline_exact','selected_exact','baseline_token_errors','selected_token_errors','seconds')},
  'candidates':{name:json.loads((root/f'{name}.report.json').read_text()) for name in ('control','aligned01','aligned05')},
- 'development_cost':{name:json.loads((root/f'{name}-dev.report.json').read_text())['packed_measurement'] for name in ('control','aligned01','aligned05')},
+ 'development_cost':{name:{'packed':(r:=json.loads((root/f'{name}-dev.report.json').read_text()))['packed_measurement'],
+                           'evaluation_elapsed_seconds':r['elapsed_seconds']} for name in ('baseline','control','aligned01','aligned05')},
+ 'checkpoint_bytes':{name:(root/f'{name}.pt').stat().st_size for name in ('control','aligned01','aligned05')},
  'promoted':promotion['promoted'],'promotion_rule':promotion['rule'],'confirmation':None,
  'limitations':'Known-input codec only. Dev set reused for checkpoint and promotion. Optional public-project holdout is lexically screened but not guaranteed independent; compilation covers only standalone-compatible originals.'}
 if promotion['promoted']:

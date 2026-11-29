@@ -31,6 +31,7 @@ def main():
     device=torch.device(args.device)
     if device.type=='cuda' and not torch.cuda.is_available(): raise SystemExit('GPU unavailable')
     cfg,model=load_codec(args.config,args.checkpoint,device); seed_all(args.seed)
+    if device.type=='cuda': torch.cuda.reset_peak_memory_stats(device)
     tok=load_base_tokenizer(cfg.tokenizer); eos,pad=int(tok.eos_token_id),int(tok.pad_token_id); context=int(cfg.model.context_length)
     def pack(rows):
         output=[]
@@ -86,6 +87,7 @@ def main():
     summary={'weight':args.weight,'selected_step':best_step,'initial':initial,'selected':best,'seconds':time.perf_counter()-started,
              'train_sha256':sha256_file(args.train),'teacher_sha256':sha256_file(args.teacher),'validation_sha256':sha256_file(args.validation),
              'base_sha256':sha256_file(args.checkpoint),'output_sha256':sha256_file(out),
+             'peak_allocated_gib':torch.cuda.max_memory_allocated(device)/1024**3 if device.type=='cuda' else None,
              'scope':'Frozen codebooks and decoder; encoder-only CE with optional searched-quantized-latent MSE. Development targets select checkpoint.',
              'limitations':'One seed and bounded training subset; MSE alignment does not ensure matching discrete teacher indices. Not generation.'}
     with report.open('x',encoding='utf-8') as f: json.dump(summary,f,indent=2); f.write('\n')
