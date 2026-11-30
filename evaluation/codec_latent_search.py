@@ -1,6 +1,8 @@
 """Encoder-side latent optimization followed by discrete VQ projection."""
 import argparse
+import hashlib
 import json
+import math
 import time
 from pathlib import Path
 import torch
@@ -12,12 +14,22 @@ from evaluation.godot_csharp_codec_eval import visible_text
 from training.data import encode_text, fixed_sequence, load_base_tokenizer, sha256_file
 
 
+def perturb_latent(z, noise_std, seed, key):
+    """Apply per-record reproducible noise; zero keeps the original latent."""
+    if noise_std == 0:
+        return z
+    stable_seed=int.from_bytes(hashlib.sha256(f'{seed}\0{key}'.encode()).digest()[:8], 'big') % (2**63-1)
+    generator=torch.Generator(device=z.device).manual_seed(stable_seed)
+    return z+noise_std*torch.randn(z.shape,device=z.device,dtype=z.dtype,generator=generator)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('config','checkpoint','input','baseline','initial-search','output'): p.add_argument('--'+name,required=True)
     p.add_argument('--device',default='cuda'); p.add_argument('--steps',type=int,default=64); p.add_argument('--lr',type=float,default=.01)
+    p.add_argument('--noise-std',type=float,default=0.0); p.add_argument('--seed',type=int,default=42)
     args=p.parse_args(); out=Path(args.output)
-    if args.steps<1 or args.lr<=0: p.error('Invalid optimizer settings')
+    if args.steps<1 or not math.isfinite(args.lr) or args.lr<=0 or not math.isfinite(args.noise_std) or args.noise_std<0: p.error('Invalid optimizer settings')
     if out.exists() or out.with_suffix('.report.json').exists(): raise SystemExit('Output exists')
     source,baseline,initial=(load_rows(x) for x in (args.input,args.baseline,args.initial_search))
     meta=json.loads(Path(args.baseline).with_suffix('.report.json').read_text())
@@ -51,6 +63,7 @@ def main():
             init_errors=int(init_err[0]); best_errors=init_errors; best_ce=float(init_ce[0]); best_text=text
             z0=model.vq.idx_to_z_q(selected).detach()
         if init_errors:
+            z0=perturb_latent(z0,args.noise_std,args.seed,key)
             z=z0.clone().requires_grad_(True); optimizer=torch.optim.Adam([z],lr=args.lr)
             for _ in range(args.steps):
                 optimizer.zero_grad(set_to_none=True)
@@ -79,10 +92,10 @@ def main():
     report={'examples':len(output),'baseline_exact':sum(r['baseline_exact'] for r in output),
             'initial_exact':sum(r['initial_exact'] for r in output),'selected_exact':sum(r['selected_exact'] for r in output),
             'initial_token_errors':sum(r['initial_token_errors'] for r in output),'selected_token_errors':sum(r['selected_token_errors'] for r in output),
-            'attempts':attempts,'steps':args.steps,'lr':args.lr,'seconds':time.perf_counter()-started,
+            'attempts':attempts,'steps':args.steps,'lr':args.lr,'noise_std':args.noise_std,'seed':args.seed,'seconds':time.perf_counter()-started,
             'input_sha256':sha256_file(args.input),'codec_sha256':sha256_file(args.checkpoint),
             'scope':'Known-input encoder optimizes continuous latent with STE, projects to discrete indices, and selects by target token errors.',
-            'limitations':'Requires original input at encoder, repeated gradient/quantization work, one full VQ stream plus offset metadata. Reused stress; not generation.'}
+            'limitations':'Requires original input at encoder, repeated gradient/quantization work, one full VQ stream plus offset metadata. Reused dataset; not generation.'}
     out.parent.mkdir(parents=True,exist_ok=True)
     with out.open('x',encoding='utf-8') as f:
         for r in output: f.write(json.dumps(r,ensure_ascii=False)+'\n')
