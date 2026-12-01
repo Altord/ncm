@@ -16,6 +16,14 @@ def main():
         i=2; changed=target.clone(); changed[0,i]=17
         with torch.no_grad(): a=model(prompt,pv,target,valid)[0,i]; b=model(prompt,pv,changed,valid)[0,i]
         assert torch.allclose(a,b,atol=1e-6),f'Target leakage: {mode}'
+        # Alter every same/later-rank true token simultaneously; no query may
+        # learn those values through other context slots in later layers.
+        for i in range(n):
+            changed=target.clone()
+            for j in range(n):
+                if rank[j]>=rank[i]: changed[0,j]=(changed[0,j]+20)%64
+            with torch.no_grad(): a=model(prompt,pv,target,valid)[0,i]; b=model(prompt,pv,changed,valid)[0,i]
+            assert torch.allclose(a,b,atol=1e-6),f'Same/later rank leaked: {mode} position {i}'
     print('Hierarchy predictor attention leak checks passed.')
 
 
