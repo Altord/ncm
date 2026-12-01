@@ -75,8 +75,8 @@ def main():
     for n in ('config','train','validation','output','mode'): p.add_argument('--'+n,required=True)
     p.add_argument('--steps',type=int,default=500); p.add_argument('--batch-size',type=int,default=4)
     p.add_argument('--eval-every',type=int,default=250); p.add_argument('--seed',type=int,default=42); p.add_argument('--device',default='cuda')
-    a=p.parse_args(); out=Path(a.output)
-    if out.exists(): raise SystemExit('Output exists')
+    a=p.parse_args(); out=Path(a.output); modelpath=out.with_suffix('.pt')
+    if out.exists() or modelpath.exists(): raise SystemExit('Output exists')
     if a.mode not in ('causal','hierarchy') or min(a.steps,a.batch_size,a.eval_every)<1: p.error('Invalid arguments')
     device=torch.device(a.device)
     if device.type=='cuda' and not torch.cuda.is_available(): raise SystemExit('GPU unavailable')
@@ -123,9 +123,12 @@ def main():
             v=metrics(validation[:64]); train_trace.append({'step':step,'loss':float(loss.detach()),'validation_first64':v})
             print(json.dumps(train_trace[-1]),flush=True)
     evaluation=metrics(validation)
+    out.parent.mkdir(parents=True,exist_ok=True)
+    torch.save({'model':model.state_dict(),'mode':a.mode,'steps':a.steps,'seed':a.seed,
+                'train_sha256':sha256_file(a.train),'validation_sha256':sha256_file(a.validation)},modelpath)
     report={'mode':a.mode,'steps':a.steps,'seed':a.seed,'training_examples':len(training),'training_skipped':train_skipped,
             'validation_skipped':val_skipped,'validation':evaluation,'training_trace':train_trace,'seconds':time.perf_counter()-started,
-            'train_sha256':sha256_file(a.train),'validation_sha256':sha256_file(a.validation),
+            'train_sha256':sha256_file(a.train),'validation_sha256':sha256_file(a.validation),'checkpoint_sha256':sha256_file(modelpath),
             'scope':'Tiny matched conditional predictor; synthetic signature prompt and true target length supplied, previous ranks are ground truth.',
             'limitations':'Teacher forcing leaks earlier correct target tokens by design; this is not free-running generation, NCM VQ, code behavior or a fresh heldout test. Model initialization and training budget are small; hierarchical positions share parallel ranks and have less context than causal positions.'}
     out.parent.mkdir(parents=True,exist_ok=True)

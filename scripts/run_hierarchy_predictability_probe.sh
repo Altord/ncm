@@ -16,7 +16,7 @@ if pgrep -f '[p]ython([0-9.]*)? .*training[.](train_tokenizer|train_generator|tr
 .venv/bin/python -m evaluation.test_hierarchy_probe_mask
 for mode in causal hierarchy; do
   stage=$mode
-  for f in "$OUT/$mode.json" "$OUT/$mode.log"; do [ ! -e "$f" ] || { echo "Existing output: $f" >&2; exit 1; }; done
+  for f in "$OUT/$mode.json" "$OUT/$mode.pt" "$OUT/$mode.log"; do [ ! -e "$f" ] || { echo "Existing output: $f" >&2; exit 1; }; done
   timeout 3600 .venv/bin/python -m evaluation.train_hierarchy_predictability_probe --config "$CONFIG" --train "$DATA/train.jsonl" \
     --validation "$DATA/validation.jsonl" --output "$OUT/$mode.json" --mode "$mode" --steps 500 --eval-every 250 --batch-size 4 --seed 42 --device cuda >"$OUT/$mode.log" 2>&1
 done
