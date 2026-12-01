@@ -49,8 +49,9 @@ for name in legacy fixed; do
 done
 stage=summary
 .venv/bin/python - "$OUT" <<'PY'
-import json,sys
+import json,statistics,sys
 from pathlib import Path
+import torch
 p=Path(sys.argv[1]); out=p/'summary.json'
 if out.exists(): raise SystemExit('Summary exists')
 results={}
@@ -61,6 +62,19 @@ for name in ('legacy','fixed'):
         results[name][dataset]={k:r[k] for k in ('examples','valid_tokens','valid_token_accuracy','exact_sequence_matches','mean_character_similarity','input_sha256')}
     val=[json.loads(x) for x in (p/name/'logs/validation.jsonl').read_text().splitlines() if x.strip()]
     results[name]['validation']=val[-1]
+    train=[json.loads(x) for x in (p/name/'logs/train.jsonl').read_text().splitlines() if x.strip()]
+    speeds=[r['examples_per_second'] for r in train if 'examples_per_second' in r]
+    results[name]['training_median_examples_per_second']=statistics.median(speeds) if speeds else None
+    state=torch.load(p/name/'checkpoints/step-00001000.pt',map_location='cpu',weights_only=False)['model']
+    levels={}
+    for level in (0,1,32,63):
+        count_keys=[k for k in state if k.endswith(f'ema_cluster_size_{level}')]
+        weight_keys=[k for k in state if k.endswith(f'embeddings.{level}.weight')]
+        if len(count_keys)!=1 or len(weight_keys)!=1: raise SystemExit(f'Unexpected quantizer state: {name} level {level}')
+        counts=state[count_keys[0]].float(); norms=state[weight_keys[0]].float().norm(dim=-1)
+        levels[str(level)]={'count_below_001':int((counts<.01).sum()),'total_codes':counts.numel(),
+                            'median_norm':float(norms.median()),'max_norm':float(norms.max())}
+    results[name]['ema_diagnostics']=levels
 for dataset in ('methods','external'):
     if results['legacy'][dataset]['input_sha256']!=results['fixed'][dataset]['input_sha256']: raise SystemExit('Evaluation data differs')
 report={'results':results,'scope':'Fresh matched 1k codec training runs; same config except quantizer EMA initial counts 0 vs 1, following upstream PR 20.',

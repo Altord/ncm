@@ -1,0 +1,22 @@
+# Upstream and training research — 2026-11-30
+
+## Upstream audit
+
+The official [HazyResearch/ncm](https://github.com/HazyResearch/ncm) `main` HEAD inspected on 2026-11-30 was [`af2cf6f63d4b4a1f8b0906a16388d6753f240992`](https://github.com/HazyResearch/ncm/commit/af2cf6f63d4b4a1f8b0906a16388d6753f240992), a merge of [PR #20](https://github.com/HazyResearch/ncm/pull/20). GitHub's complete recursive tree (84 entries, not truncated) listed evaluation, model and inference files but no training module. The [request for a trainer](https://github.com/HazyResearch/ncm/issues/10) remains open; a collaborator said it would be added, without a release date. A third party linked a purported implementation; it is not official and its reported results have not been verified here.
+
+PR #20 initializes VQ EMA cluster counts to ones to match the initial EMA weight sums. The old upstream/local initialization sets counts to zeros and sums to initial code vectors; an unused vector can be divided by nearly epsilon after the first EMA update. Our local code had the old initialization. The actual broader-codec run configuration has k-means initialization disabled, restart threshold zero and decay .95. This makes the issue relevant to fresh training, but does not establish how much it affected our final checkpoints. Existing checkpoint buffers override initialization on load. At step 1000 in an existing run, 505/512 entries at level 0 and 319/512 at level 1 had EMA counts below .01; these are instantaneous EMA counts, not proof of lifetime nonuse or the cause of reconstruction errors.
+
+Separate [issue #16](https://github.com/HazyResearch/ncm/issues/16) discusses incorrectly scaled dead-code restarts when `restart_threshold > 0`; our cited configuration uses zero, so its restart bug does not directly apply to that experiment. A collaborator reported that restarts improved reconstruction yet worsened downstream generation in their experiments. [PR #27](https://github.com/HazyResearch/ncm/pull/27) proposes a restart fix and remained open at this audit. Do not treat either issue as proof of performance on this repository.
+
+## Alternatives considered
+
+- [Proxy Compression for Language Modeling](https://arxiv.org/abs/2602.04289), ICML 2026, jointly trains language models on bytes and compressed views and reports code-modeling efficiency gains. Its raw-byte generation is relevant to exact character handling, but it is not an NCM VQ codec and does not establish NCM reconstruction or generation results.
+- [LLM-based Source Code Compression via Thresholded Symbol Ranking](https://arxiv.org/abs/2607.24192), 2026, losslessly stores bounded-rank predictions and exceptions. This motivates a practical exact-storage baseline, but the exception stream requires known input and does not teach a concept generator to produce arbitrary identifiers.
+- [QINCo2](https://arxiv.org/abs/2501.03078) improves learned residual quantization for vector search; its vector-level metric does not demonstrate source-code exact reconstruction or easy generation. It is an architectural research option, not a justified drop-in replacement.
+- [Rotation Trick](https://arxiv.org/abs/2410.06424) was already screened locally in `codec-rotation-estimator-1k`; the aggregate multiscale variant worsened early validation/method accuracy. Do not repeat it under the same conditions.
+
+## Prepared next step
+
+The matched screen `scripts/run_codec_upstream_ema_screen.sh` trains two fresh 64-level models for 1,000 updates with identical training data, seed, model, schedule and environment; only initial EMA counts differ. It evaluates both on the same previously used methods and external set. This is a causal screen for a concrete training implementation difference, not a final claim about exact code generation, a fresh independent test, or a 5k/30k result. Checkpoint selection and evaluation should compare exact methods, token accuracy, per-level utilization/norms and cost, and verify any promising result on another seed and untouched projects before promotion. A tiny CPU unit test verified that the opt-in fix avoids the first-update unused-code norm explosion and that loading an old checkpoint restores its original buffers. Existing behavior remains default; no existing checkpoint was changed.
+
+The user asked for a launch signal before each batch and separate signal before reviewing results. The matched screen is prepared, not launched. Run detached when instructed, provide an estimated check-back time, and do not monitor in the interim.
