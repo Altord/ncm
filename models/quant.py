@@ -276,6 +276,7 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         learned_l1_cascade_norm_final=False,
         restart_threshold=0.0,
         ema_scale_by_world_size=False,
+        ema_init_counts_one=False,
         kmeans_init=False,
         kmeans_iters=10,
         pre_quant_norm_type='group',
@@ -342,7 +343,10 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             emb.weight.data.normal_()
             emb.weight.requires_grad_(False)
         for i, vs in enumerate(self.vqvae_vocab_sizes):
-            self.register_buffer(f'ema_cluster_size_{i}', torch.zeros(vs))
+            # Opt-in upstream PR #20: initial EMA sums contain the codebook,
+            # so a matching prior count of one avoids unused-code explosions.
+            initial_counts = torch.ones(vs) if ema_init_counts_one else torch.zeros(vs)
+            self.register_buffer(f'ema_cluster_size_{i}', initial_counts)
             self.register_buffer(f'ema_w_{i}', self.embeddings[i].weight.data.clone())
             self.register_buffer(f'codebook_hit_{i}', torch.zeros(vs, dtype=torch.long))
 
