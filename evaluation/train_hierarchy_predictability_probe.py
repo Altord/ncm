@@ -58,7 +58,7 @@ class Probe(nn.Module):
         self.norm=nn.LayerNorm(width)
         self.register_buffer('attention',attention_mask(target_length,prompt_length,mode),persistent=False)
 
-    def forward(self,prompt,prompt_valid,target,target_valid):
+    def forward(self,prompt,prompt_valid,target,target_valid,query_positions=None):
         batch=target.shape[0]; p=self.prompt_length; n=self.target_length
         tp=self.target_pos(torch.arange(n,device=target.device))
         pp=self.prompt_pos(torch.arange(p,device=target.device))
@@ -67,7 +67,10 @@ class Probe(nn.Module):
         padding=torch.cat([torch.zeros(batch,1,device=target.device,dtype=torch.bool),~prompt_valid,~target_valid,
                            torch.zeros(batch,n,device=target.device,dtype=torch.bool)],dim=1)
         hidden=self.transformer(x,mask=self.attention,src_key_padding_mask=padding)
-        return F.linear(self.norm(hidden[:,1+p+n:]),self.tokens.weight)
+        result=hidden[:,1+p+n:]
+        if query_positions is not None:
+            result=result.index_select(1,query_positions)
+        return F.linear(self.norm(result),self.tokens.weight)
 
 
 def main():

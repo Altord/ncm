@@ -16,6 +16,8 @@ def main():
         i=2; changed=target.clone(); changed[0,i]=17
         with torch.no_grad(): a=model(prompt,pv,target,valid)[0,i]; b=model(prompt,pv,changed,valid)[0,i]
         assert torch.allclose(a,b,atol=1e-6),f'Target leakage: {mode}'
+        with torch.no_grad(): subset=model(prompt,pv,target,valid,query_positions=torch.tensor([i]))[0,0]
+        assert torch.allclose(a,subset,atol=1e-6),f'Query subset mismatch: {mode}'
         # Alter every same/later-rank true token simultaneously; no query may
         # learn those values through other context slots in later layers.
         for i in range(n):
