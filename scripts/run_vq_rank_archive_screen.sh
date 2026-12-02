@@ -9,6 +9,8 @@ CODEC="$BASE/codec-deterministic-decoder-control/decoder.pt"
 OUT="$BASE/vq-rank-archive-screen"
 mkdir -p "$OUT"
 export PYTHONUNBUFFERED=1 TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
+if pgrep -f '[p]ython([0-9.]*)? .*training[.](train_tokenizer|train_generator|train_searched_code_encoder)' >/dev/null; then echo 'Another trainer is running.' >&2; exit 1; fi
+.venv/bin/python -c 'import torch; assert torch.cuda.is_available() and torch.cuda.mem_get_info()[0] >= 4*1024**3, "GPU unavailable or less than 4 GiB free"'
 .venv/bin/python -m evaluation.test_vq_rank_archive
 for spec in methods54:codec-frozen-confirmation/methods.jsonl:codec-frozen-confirmation/latent512.jsonl projects60:codec-accelerated-fresh-confirmation/methods.jsonl:codec-accelerated-continuation/rate02.jsonl; do
   IFS=: read -r name input search <<< "$spec"; stage=$name
