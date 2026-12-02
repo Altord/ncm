@@ -35,6 +35,12 @@ def fallback_record(raw):
     return _varint(1)+_varint(len(compressed))+compressed
 
 
+def select_guarded(choices):
+    """Smallest exact archive record without increasing full-stream token errors."""
+    full_errors=choices[-1][4]
+    return min((c for c in choices if c[4]<=full_errors),key=lambda x:(x[0],x[1]))
+
+
 @torch.no_grad()
 def partial_latents(vq,indices,endpoints):
     result={}; start=0; length=int(vq.levels[-1]); z=None
@@ -85,7 +91,7 @@ def main():
     for n in ('config','checkpoint','input','search','output'): p.add_argument('--'+n,required=True)
     p.add_argument('--device',default='cuda'); p.add_argument('--limit',type=int,default=0)
     a=p.parse_args(); root=Path(a.output)
-    files={name:root.with_suffix('.'+name) for name in ('adaptive','full','zlib','report.json')}
+    files={name:root.with_suffix('.'+name) for name in ('adaptive','guarded','full','zlib','report.json')}
     if any(x.exists() for x in files.values()): raise SystemExit('Output exists')
     if a.limit<0: p.error('Invalid limit')
     source,search=load_rows(a.input),load_rows(a.search)
@@ -99,9 +105,10 @@ def main():
     widths=level_widths(model.vq); total_levels=len(widths)
     if total_levels!=64: raise SystemExit('Expected 64-level reference codec')
     endpoints=(1,4,8,16,32,48,64); rows=list(source.items())[:a.limit or None]
-    adaptive=bytearray(b'APV1'+_varint(len(rows))); full=bytearray(b'APV1'+_varint(len(rows)))
+    adaptive=bytearray(b'APV1'+_varint(len(rows))); guarded=bytearray(b'APV1'+_varint(len(rows))); full=bytearray(b'APV1'+_varint(len(rows)))
     zlib_archive=bytearray(b'ZLB1'+_varint(len(rows)))
-    counts=Counter(); corrected_tokens=Counter(); correction_bytes=Counter(); raw_exact=Counter(); source_bytes=0; fallback=0
+    counts=Counter(); guarded_counts=Counter(); corrected_tokens=Counter(); correction_bytes=Counter(); raw_exact=Counter()
+    vq_positions=Counter(); vq_bytes=Counter(); source_bytes=0; fallback=0
     if device.type=='cuda': torch.cuda.synchronize(device)
     start=time.perf_counter()
     with torch.inference_mode():
@@ -110,7 +117,7 @@ def main():
             compressed=zlib.compress(raw); zlib_archive.extend(_varint(len(compressed))); zlib_archive.extend(compressed)
             ids=encode_text(tok,text,True); saved=search[key]; offset=int(saved.get('offset',0))
             if not ids or len(ids)+offset>context or offset<0 or visible_text(tok,ids,eos,pad)!=text:
-                rec=fallback_record(raw); adaptive.extend(rec); full.extend(rec); fallback+=1; continue
+                rec=fallback_record(raw); adaptive.extend(rec); guarded.extend(rec); full.extend(rec); fallback+=1; continue
             codes=saved['codes']; widths_flat=[w for group in widths for w in group]
             if len(codes)!=len(widths_flat): raise SystemExit(f'Index count differs: {key}')
             tensor=torch.tensor([codes],device=device,dtype=torch.long)
@@ -125,19 +132,20 @@ def main():
                 if visible_text(tok,apply_exact_residual(pred,residual),eos,pad)!=text: raise SystemExit(f'Correction failed: {key}')
                 active=sum(len(g) for g in widths[:level]); packed=pack_codes(codes[:active],widths_flat[:active])
                 record=make_record(level,offset,len(ids),packed,residual)
-                choices.append((len(record),level,record,residual,sum(x!=y for x,y in zip(ids,pred)),visible_text(tok,pred,eos,pad)==text))
-            best=min(choices,key=lambda x:(x[0],x[1])); alllevels=choices[-1]
-            adaptive.extend(best[2]); full.extend(alllevels[2]); counts[str(best[1])]+=1
-            for name,choice in (('adaptive',best),('full',alllevels)):
+                choices.append((len(record),level,record,residual,sum(x!=y for x,y in zip(ids,pred)),visible_text(tok,pred,eos,pad)==text,active,len(packed)))
+            best=min(choices,key=lambda x:(x[0],x[1])); guard=select_guarded(choices); alllevels=choices[-1]
+            adaptive.extend(best[2]); guarded.extend(guard[2]); full.extend(alllevels[2]); counts[str(best[1])]+=1; guarded_counts[str(guard[1])]+=1
+            for name,choice in (('adaptive',best),('guarded',guard),('full',alllevels)):
                 correction_bytes[name]+=len(choice[3]); corrected_tokens[name]+=choice[4]; raw_exact[name]+=choice[5]
+                vq_positions[name]+=choice[6]; vq_bytes[name]+=choice[7]
             if idx%16==0 or idx==len(rows): print(f'Processed {idx}/{len(rows)}',flush=True)
     if device.type=='cuda': torch.cuda.synchronize(device)
     encode_seconds=time.perf_counter()-start
     root.parent.mkdir(parents=True,exist_ok=True)
-    for name,blob in (('adaptive',adaptive),('full',full),('zlib',zlib_archive)):
+    for name,blob in (('adaptive',adaptive),('guarded',guarded),('full',full),('zlib',zlib_archive)):
         with files[name].open('xb') as f: f.write(blob)
     results={}
-    for name in ('adaptive','full'):
+    for name in ('adaptive','guarded','full'):
         blob=files[name].read_bytes()
         if device.type=='cuda': torch.cuda.synchronize(device)
         start=time.perf_counter(); decoded=decode_archive(blob,model,tok,widths,eos,pad,device,context)
@@ -147,7 +155,8 @@ def main():
         if len(decoded)!=len(rows) or exact!=len(rows): raise AssertionError('Archive did not restore all bytes')
         results[name]={'bytes':len(blob),'ratio':len(blob)/max(1,source_bytes),'byte_exact':exact,
                        'raw_decoder_exact':raw_exact[name],'correction_bytes':correction_bytes[name],
-                       'corrected_tokens':corrected_tokens[name],'decode_seconds':seconds}
+                       'corrected_tokens':corrected_tokens[name],'vq_indices':vq_positions[name],
+                       'vq_payload_bytes':vq_bytes[name],'decode_seconds':seconds}
     # Verify the fully framed conventional baseline without source access.
     zb=files['zlib'].read_bytes(); count,pos=_read_varint(zb,4); decoded=[]
     if zb[:4]!=b'ZLB1': raise ValueError('Invalid zlib archive')
@@ -158,10 +167,10 @@ def main():
     if pos!=len(zb) or count!=len(rows) or any(x!=r['target'].encode('utf-8') for x,(_,r) in zip(decoded,rows)):
         raise AssertionError('Zlib archive failed')
     report={'examples':len(rows),'source_bytes':source_bytes,'results':results,'zlib_bytes':len(zb),
-            'adaptive_levels':dict(counts),'fallback_records':fallback,'candidate_levels':list(endpoints),
+            'adaptive_levels':dict(counts),'guarded_levels':dict(guarded_counts),'fallback_records':fallback,'candidate_levels':list(endpoints),
             'encoder_candidate_seconds':encode_seconds,'input_sha256':sha256_file(a.input),'search_sha256':sha256_file(a.search),
             'checkpoint_sha256':sha256_file(a.checkpoint),
-            'scope':'Known-input encoder tests prefixes of one saved 64-level VQ stream and stores exact token corrections; decoder receives archive only.',
+            'scope':'Known-input encoder tests prefixes of one saved 64-level VQ stream and stores exact token corrections; guarded selection cannot increase per-record token errors versus all 64 levels; decoder receives archive only.',
             'limitations':'The correction stream requires original text at encoding and cannot fix unknown generated targets. Prefix selection evaluates seven decodes and occurs after the expensive saved search; timing excludes search, model loading and file I/O. Shared model/tokenizer/config and record IDs excluded. Previously used datasets; no generation or behavior test.'}
     with files['report.json'].open('x',encoding='utf-8') as f: json.dump(report,f,indent=2); f.write('\n')
     print(json.dumps(report,indent=2),flush=True)
