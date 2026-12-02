@@ -5,6 +5,7 @@ only the archive plus the fixed model/tokenizer; source text scores verification
 The model is a small base-token probe, not the 64-level NCM VQ model.
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 import time
@@ -87,6 +88,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for n in ('config','input','checkpoint','training-report','output','mode'): p.add_argument('--'+n,required=True)
     p.add_argument('--device',default='cuda'); p.add_argument('--limit',type=int,default=0)
+    p.add_argument('--omit-prompt',action='store_true',help='Encode with an empty prompt; archive stores no prompt for coded records.')
     a=p.parse_args(); root=Path(a.output); files={k:root.with_suffix('.'+k) for k in ('hac','zlib','report.json')}
     if any(p.exists() for p in files.values()): raise SystemExit('Output exists')
     if a.mode not in ('causal','hierarchy') or a.limit<0: p.error('Invalid mode or limit')
@@ -110,19 +112,31 @@ def main():
     fingerprint=tokenizer_fingerprint(tok); mode_id=0 if a.mode=='causal' else 1
     archive=bytearray(b'HAC1'+bytes.fromhex(checkpoint_hash)+fingerprint+_varint(mode_id)+_varint(len(rows)))
     baseline=bytearray(b'ZLB2'+_varint(len(rows))); source_bytes=prompt_bytes=compressed_prompts=arithmetic_bytes=fallback=calls=0
+    fallback_reasons=Counter()
     if device.type=='cuda': torch.cuda.synchronize(device)
     started=time.perf_counter()
     for idx,row in enumerate(rows,1):
         raw=row['target'].encode('utf-8'); source_bytes+=len(raw); digest=hashlib.sha256(raw).digest(); z=zlib.compress(raw)
         baseline.extend(_varint(len(z))); baseline.extend(z); baseline.extend(digest)
-        prompt=row['prompt']; prompt_raw=prompt.encode('utf-8'); prompt_ids=encode_text(tok,prompt,False); truth=encode_text(tok,row['target'],True)
-        if not truth or not prompt_ids or len(truth)>256 or len(prompt_ids)>64 or any(x<0 or x>=vocab for x in prompt_ids+truth) or visible_text(tok,truth,eos,pad)!=row['target']:
+        prompt='' if a.omit_prompt else row['prompt']; prompt_raw=prompt.encode('utf-8')
+        prompt_ids=[] if a.omit_prompt else encode_text(tok,prompt,False); truth=encode_text(tok,row['target'],True)
+        reason=None
+        if not truth or len(truth)>256: reason='target_length'
+        elif not a.omit_prompt and (not prompt_ids or len(prompt_ids)>64): reason='prompt_length'
+        elif any(x<0 or x>=vocab for x in prompt_ids+truth): reason='token_out_of_vocab'
+        elif visible_text(tok,truth,eos,pad)!=row['target']: reason='tokenizer_not_byte_exact'
+        if reason:
             archive.extend(_varint(1)); archive.extend(_varint(len(z))); archive.extend(z); archive.extend(digest); fallback+=1
+            fallback_reasons[reason]+=1
         else:
-            compressed=zlib.compress(prompt_raw); body,num_calls=encode_tokens(model,prompt_ids,truth,pad,device,a.mode); calls+=num_calls
-            archive.extend(_varint(0)); archive.extend(_varint(len(compressed))); archive.extend(compressed)
+            body,num_calls=encode_tokens(model,prompt_ids,truth,pad,device,a.mode); calls+=num_calls
+            if a.omit_prompt:
+                archive.extend(_varint(2))
+            else:
+                compressed=zlib.compress(prompt_raw); archive.extend(_varint(0)); archive.extend(_varint(len(compressed))); archive.extend(compressed)
+                prompt_bytes+=len(prompt_raw); compressed_prompts+=len(compressed)
             archive.extend(_varint(len(truth))); archive.extend(_varint(len(body))); archive.extend(body); archive.extend(digest)
-            prompt_bytes+=len(prompt_raw); compressed_prompts+=len(compressed); arithmetic_bytes+=len(body)
+            arithmetic_bytes+=len(body)
         if idx%16==0 or idx==len(rows): print(f'Encoded {idx}/{len(rows)}',flush=True)
     if device.type=='cuda': torch.cuda.synchronize(device)
     encode_seconds=time.perf_counter()-started
@@ -142,11 +156,14 @@ def main():
         record_mode,pos=_read_varint(blob,pos)
         if record_mode==1:
             size,pos=_read_varint(blob,pos); body,pos=_take(blob,pos,size); raw=zlib.decompress(body)
-        elif record_mode==0:
-            size,pos=_read_varint(blob,pos); body,pos=_take(blob,pos,size); prompt=zlib.decompress(body).decode('utf-8')
+        elif record_mode in (0,2):
+            if record_mode==0:
+                size,pos=_read_varint(blob,pos); body,pos=_take(blob,pos,size); prompt=zlib.decompress(body).decode('utf-8')
+                prompt_ids=encode_text(tok,prompt,False)
+            else:
+                prompt_ids=[]
             length,pos=_read_varint(blob,pos); size,pos=_read_varint(blob,pos); coded,pos=_take(blob,pos,size)
-            prompt_ids=encode_text(tok,prompt,False)
-            if not prompt_ids or len(prompt_ids)>64 or not 1<=length<=256: raise ValueError('Invalid record lengths')
+            if (record_mode==0 and not prompt_ids) or len(prompt_ids)>64 or not 1<=length<=256: raise ValueError('Invalid record lengths')
             ids=decode_tokens(model,prompt_ids,length,coded,pad,device,a.mode)
             raw=visible_text(tok,ids,eos,pad).encode('utf-8')
         else: raise ValueError('Invalid record mode')
@@ -167,11 +184,12 @@ def main():
     report={'examples':len(rows),'byte_exact':len(decoded),'source_utf8_bytes':source_bytes,'archive_bytes':len(blob),
             'archive_to_input_ratio':len(blob)/max(1,source_bytes),'framed_checksummed_zlib_bytes':len(zb),
             'arithmetic_bytes':arithmetic_bytes,'prompt_utf8_bytes':prompt_bytes,'compressed_prompt_bytes':compressed_prompts,
-            'fallback_records':fallback,'forward_calls_encode':calls,'encode_seconds':encode_seconds,'decode_seconds':decode_seconds,
+            'fallback_records':fallback,'fallback_reasons':dict(fallback_reasons),'omit_prompt':a.omit_prompt,
+            'forward_calls_encode':calls,'encode_seconds':encode_seconds,'decode_seconds':decode_seconds,
             'mode':a.mode,'checkpoint_sha256':checkpoint_hash,'checkpoint_bytes':Path(a.checkpoint).stat().st_size,
             'tokenizer_fingerprint':fingerprint.hex(),'input_sha256':sha256_file(a.input),
-            'scope':'Lossless arithmetic coding of known source tokens using the saved conditional token hierarchy predictor; prompt, lengths and checksums are stored.',
-            'limitations':'Not an NCM VQ model or a free-running generator test. Prompts are synthetic target-derived signatures and included in archive. Shared model/tokenizer excluded; checkpoint size reported. GPU logits and integer CDF must match exactly across encode/decode; only same-environment verification. Previously used dataset; target count and per-record IDs excluded. Encoding includes zlib baseline and prompt tokenization, not model load or disk I/O.'}
+            'scope':'Lossless arithmetic coding of known source tokens using the saved token hierarchy predictor; lengths and checksums are stored, and prompts are stored only when supplied.',
+            'limitations':'Not an NCM VQ model or a free-running generator test. If used, prompts are synthetic target-derived signatures and included in the archive; empty-prompt inference is out of distribution for this checkpoint. Shared model/tokenizer excluded; checkpoint size reported. GPU logits and integer CDF must match exactly across encode/decode; only same-environment verification. Previously used dataset; per-record IDs excluded. Encoding includes zlib baseline and tokenization, not model load or disk I/O.'}
     with files['report.json'].open('x',encoding='utf-8') as f: json.dump(report,f,indent=2); f.write('\n')
     print(json.dumps(report,indent=2),flush=True)
 
