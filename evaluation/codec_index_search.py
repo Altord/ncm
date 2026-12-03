@@ -136,7 +136,7 @@ def main():
             initial_codes = {r['id']: r for r in code_rows}
         else:
             if any('codes' not in r for r in initial.values()): raise SystemExit('Initial index codes missing')
-            initial_codes = {k: {'indices': torch.tensor(r['codes'])} for k, r in initial.items()}
+            initial_codes = {k: {'indices': torch.tensor(r['codes']), 'offset': int(r.get('offset', 0))} for k, r in initial.items()}
         if initial.keys() != initial_codes.keys(): raise SystemExit('Initial search code IDs differ')
     rows, output, attempts, accepted_total = list(original.values())[:args.max_examples], [], 0, 0
     start_time = time.perf_counter()
