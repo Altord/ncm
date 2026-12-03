@@ -23,13 +23,22 @@ def perturb_latent(z, noise_std, seed, key):
     return z+noise_std*torch.randn(z.shape,device=z.device,dtype=z.dtype,generator=generator)
 
 
+def error_weighted_loss(per, logits, target, mask, error_weight):
+    """Emphasize current discrete errors without changing candidate selection."""
+    if not math.isfinite(error_weight) or error_weight < 1: raise ValueError('Invalid error weight')
+    with torch.no_grad():
+        weights=mask.float()*(1+(error_weight-1)*(logits.argmax(-1)!=target).float())
+    return (per*weights).sum()/weights.sum().clamp_min(1)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('config','checkpoint','input','baseline','initial-search','output'): p.add_argument('--'+name,required=True)
     p.add_argument('--device',default='cuda'); p.add_argument('--steps',type=int,default=64); p.add_argument('--lr',type=float,default=.01)
     p.add_argument('--noise-std',type=float,default=0.0); p.add_argument('--seed',type=int,default=42)
+    p.add_argument('--error-weight',type=float,default=1.0)
     args=p.parse_args(); out=Path(args.output)
-    if args.steps<1 or not math.isfinite(args.lr) or args.lr<=0 or not math.isfinite(args.noise_std) or args.noise_std<0: p.error('Invalid optimizer settings')
+    if args.steps<1 or not math.isfinite(args.lr) or args.lr<=0 or not math.isfinite(args.noise_std) or args.noise_std<0 or not math.isfinite(args.error_weight) or args.error_weight<1: p.error('Invalid optimizer settings')
     if out.exists() or out.with_suffix('.report.json').exists(): raise SystemExit('Output exists')
     source,baseline,initial=(load_rows(x) for x in (args.input,args.baseline,args.initial_search))
     meta=json.loads(Path(args.baseline).with_suffix('.report.json').read_text())
@@ -71,12 +80,13 @@ def main():
                 # Forward is an actual discrete decode; only its encoder-side gradient is approximated.
                 logits=model.decoder(z+(q-z).detach())
                 per=F.cross_entropy(logits.float().transpose(1,2),x,reduction='none')
-                loss=(per*mask).sum()/mask.sum().clamp_min(1)
+                ce=(per*mask).sum()/mask.sum().clamp_min(1)
+                loss=error_weighted_loss(per,logits,x,mask,args.error_weight)
                 if not torch.isfinite(loss): raise RuntimeError('Nonfinite latent loss')
                 with torch.no_grad():
-                    err=int(((logits.argmax(-1)!=x)&mask).sum()); ce=float(loss)
-                    if (err,ce)<(best_errors,best_ce):
-                        selected=indices.clone(); best_errors=err; best_ce=ce
+                    err=int(((logits.argmax(-1)!=x)&mask).sum()); candidate_ce=float(ce)
+                    if (err,candidate_ce)<(best_errors,best_ce):
+                        selected=indices.clone(); best_errors=err; best_ce=candidate_ce
                         best_text=visible_text(tok,logits[0].argmax(-1)[offset:].tolist(),eos,pad)
                     attempts+=1
                 if best_errors==0: break
@@ -92,7 +102,7 @@ def main():
     report={'examples':len(output),'baseline_exact':sum(r['baseline_exact'] for r in output),
             'initial_exact':sum(r['initial_exact'] for r in output),'selected_exact':sum(r['selected_exact'] for r in output),
             'initial_token_errors':sum(r['initial_token_errors'] for r in output),'selected_token_errors':sum(r['selected_token_errors'] for r in output),
-            'attempts':attempts,'steps':args.steps,'lr':args.lr,'noise_std':args.noise_std,'seed':args.seed,'seconds':time.perf_counter()-started,
+            'attempts':attempts,'steps':args.steps,'lr':args.lr,'noise_std':args.noise_std,'seed':args.seed,'error_weight':args.error_weight,'seconds':time.perf_counter()-started,
             'input_sha256':sha256_file(args.input),'codec_sha256':sha256_file(args.checkpoint),
             'scope':'Known-input encoder optimizes continuous latent with STE, projects to discrete indices, and selects by target token errors.',
             'limitations':'Requires original input at encoder, repeated gradient/quantization work, one full VQ stream plus offset metadata. Reused dataset; not generation.'}
