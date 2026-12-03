@@ -94,6 +94,25 @@ def is_improvement(new_errors, new_ce, old_errors, old_ce):
     return (int(new_errors), float(new_ce)) < (int(old_errors), float(old_ce))
 
 
+def pair_proposals(codes, singles, budget):
+    """Combine changes at distinct positions, prioritizing highly ranked pairs."""
+    if budget < 0: raise ValueError('Invalid pair budget')
+    if budget == 0: return []
+    changes=[]
+    for proposal in singles:
+        positions=(proposal != codes).nonzero(as_tuple=False)
+        if positions.shape[0] != 1 or int(positions[0,0]) != 0: raise ValueError('Expected a single-index proposal')
+        pos=int(positions[0,1]); changes.append((pos,int(proposal[0,pos])))
+    result=[]
+    pairs=sorted(((i,j) for i in range(len(changes)) for j in range(i+1,len(changes))),key=lambda v:(sum(v),v[0],v[1]))
+    for i,j in pairs:
+        a,av=changes[i]; b,bv=changes[j]
+        if a==b: continue
+        trial=codes.clone(); trial[0,a]=av; trial[0,b]=bv; result.append(trial)
+        if len(result)>=budget: break
+    return result
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('config', 'checkpoint', 'input', 'baseline', 'output'):
@@ -101,11 +120,12 @@ def main():
     p.add_argument('--max-examples', type=int, default=64)
     p.add_argument('--budget', type=int, default=4)
     p.add_argument('--rounds', type=int, default=1)
+    p.add_argument('--pair-budget', type=int, default=0, help='Additional two-index candidates per round')
     p.add_argument('--initial-search', help='Stochastic-search JSONL with matching .report.json and .codes.pt')
     p.add_argument('--all-levels', action='store_true', help='Rank substitutions across every VQ level')
     p.add_argument('--device', default='cuda')
     args = p.parse_args()
-    if args.max_examples < 1 or args.budget < 1 or args.rounds < 1: p.error('Example, proposal and round budgets must be positive')
+    if args.max_examples < 1 or args.budget < 1 or args.rounds < 1 or args.pair_budget < 0: p.error('Invalid example or proposal budget')
     out = Path(args.output)
     if out.exists() or out.with_suffix('.report.json').exists(): raise SystemExit('Output exists')
     cfg = OmegaConf.load(args.config); OmegaConf.resolve(cfg)
@@ -181,6 +201,7 @@ def main():
         for _ in range(args.rounds):
             if selected == target or new_errors == 0: break
             proposals = (propose_all_levels if args.all_levels else propose)(model, selected_codes, x, mask, args.budget)
+            proposals += pair_proposals(selected_codes, proposals, args.pair_budget)
             attempts += len(proposals)
             if not proposals: break
             with torch.no_grad():
@@ -211,7 +232,7 @@ def main():
                'lost_exact': sum(r['baseline_exact'] and not r['selected_exact'] for r in output),
                'baseline_token_errors': sum(r['baseline_token_errors'] for r in output),
                'selected_token_errors': sum(r['selected_token_errors'] for r in output),
-               'attempts': attempts, 'budget_per_round': args.budget, 'max_rounds': args.rounds,
+               'attempts': attempts, 'budget_per_round': args.budget, 'pair_budget': args.pair_budget, 'max_rounds': args.rounds,
                'accepted_changes': accepted_total, 'seconds': time.perf_counter()-start_time,
                'initial_search_sha256': sha256_file(args.initial_search) if args.initial_search else None,
                'all_levels': args.all_levels,
