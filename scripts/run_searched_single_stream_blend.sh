@@ -14,7 +14,8 @@ fi
 export PYTHONUNBUFFERED=1 TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
 stage=screen
 timeout 1800 .venv/bin/python -m evaluation.codec_single_stream_logit_blend \
-  --config "$MODEL/config.yaml" --checkpoint "$MODEL/checkpoints/step-00005000.pt" \
+  --config "$MODEL/config.yaml" --checkpoint "$BASE/codec-deterministic-decoder-control/decoder.pt" \
   --adapter "$BASE/codec-diverse-latent-refiner-1k/adapter.pt" \
+  --adapter-codec "$MODEL/checkpoints/step-00005000.pt" \
   --input "$BASE/codec-accelerated-fresh-confirmation/methods.jsonl" \
   --search "$BASE/codec-accelerated-continuation/rate02.jsonl" --output "$OUT/results.jsonl"

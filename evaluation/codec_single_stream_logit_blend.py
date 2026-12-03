@@ -24,13 +24,19 @@ def main():
     p.add_argument('--batch-size', type=int, default=8)
     p.add_argument('--limit', type=int, default=0)
     p.add_argument('--search', help='Saved known-input searched VQ indices and offsets')
+    p.add_argument('--adapter-codec', help='Adapter training checkpoint; permit decoder-only changes if other model weights match exactly')
     a = p.parse_args(); out = Path(a.output); report = out.with_suffix('.report.json')
     if out.exists() or report.exists(): raise SystemExit('Output exists')
     if a.batch_size < 1 or a.limit < 0 or not torch.cuda.is_available(): raise SystemExit('Invalid batch size, limit, or no GPU')
     device = torch.device('cuda'); cfg, model = load_codec(a.config, a.checkpoint, device)
     state = torch.load(a.adapter, map_location='cpu', weights_only=False)
-    if state['codec_sha256'] != sha256_file(a.checkpoint) or state['config_sha256'] != sha256_file(a.config):
-        raise SystemExit('Adapter checkpoint or config mismatch')
+    if state['config_sha256'] != sha256_file(a.config): raise SystemExit('Adapter config mismatch')
+    if state['codec_sha256'] != sha256_file(a.checkpoint):
+        if not a.adapter_codec or state['codec_sha256'] != sha256_file(a.adapter_codec): raise SystemExit('Adapter checkpoint mismatch')
+        original=torch.load(a.adapter_codec,map_location='cpu',weights_only=False)['model']
+        current=torch.load(a.checkpoint,map_location='cpu',weights_only=False)['model']
+        if original.keys()!=current.keys() or any(not torch.equal(v,current[k]) for k,v in original.items() if not k.startswith('decoder.')):
+            raise SystemExit('Encoder or quantizer weights differ from adapter training checkpoint')
     adapter = make_latent_refiner(state['width'], state['hidden'], state.get('architecture', 'mlp'), state.get('heads', 4)).to(device)
     adapter.load_state_dict(state['adapter'], strict=True); adapter.eval()
     tok=load_base_tokenizer(cfg.tokenizer); pad,eos=int(tok.pad_token_id),int(tok.eos_token_id)
@@ -77,7 +83,8 @@ def main():
     result={'examples':len(rows),'valid_tokens':tokens,'weights':totals,'seconds':elapsed,
             'input_sha256':sha256_file(a.input),'codec_sha256':sha256_file(a.checkpoint),'adapter_sha256':sha256_file(a.adapter),
             'scope':'Known-input frozen codec: one VQ stream, two decoder passes, fixed logit blends; searched indices use target at encoding when supplied.',
-            'limitations':'Reused development sets, not independent selection or generator quality. Weights screened on these labels. No packing, compilation, behavior, or end-to-end speed measurement; representation length unchanged.'}
+            'adapter_codec_sha256':state['codec_sha256'],
+            'limitations':'Reused development sets, not independent selection or generator quality. Weights screened on these labels. No packing, compilation, behavior, or end-to-end speed measurement; representation length unchanged. If decoder differs from adapter training, all other codec weights were checked for equality.'}
     out.parent.mkdir(parents=True,exist_ok=True)
     with out.open('x',encoding='utf-8') as f:
         for row in outputs: f.write(json.dumps(row,ensure_ascii=False)+'\n')
