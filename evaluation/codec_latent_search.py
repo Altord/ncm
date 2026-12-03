@@ -31,14 +31,21 @@ def error_weighted_loss(per, logits, target, mask, error_weight):
     return (per*weights).sum()/weights.sum().clamp_min(1)
 
 
+def relaxed_latent(z, q, alpha):
+    """Forward interpolates quantized and continuous values; STE gradient stays identity."""
+    if not 0 <= alpha <= 1: raise ValueError('Invalid relaxation')
+    return z+(q-z).detach()+alpha*(z-q).detach()
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('config','checkpoint','input','baseline','initial-search','output'): p.add_argument('--'+name,required=True)
     p.add_argument('--device',default='cuda'); p.add_argument('--steps',type=int,default=64); p.add_argument('--lr',type=float,default=.01)
     p.add_argument('--noise-std',type=float,default=0.0); p.add_argument('--seed',type=int,default=42)
     p.add_argument('--error-weight',type=float,default=1.0)
+    p.add_argument('--relaxation',type=float,default=0.0,help='Initial continuous fraction, linearly annealed to zero')
     args=p.parse_args(); out=Path(args.output)
-    if args.steps<1 or not math.isfinite(args.lr) or args.lr<=0 or not math.isfinite(args.noise_std) or args.noise_std<0 or not math.isfinite(args.error_weight) or args.error_weight<1: p.error('Invalid optimizer settings')
+    if args.steps<1 or not math.isfinite(args.lr) or args.lr<=0 or not math.isfinite(args.noise_std) or args.noise_std<0 or not math.isfinite(args.error_weight) or args.error_weight<1 or not math.isfinite(args.relaxation) or not 0<=args.relaxation<=1: p.error('Invalid optimizer settings')
     if out.exists() or out.with_suffix('.report.json').exists(): raise SystemExit('Output exists')
     source,baseline,initial=(load_rows(x) for x in (args.input,args.baseline,args.initial_search))
     meta=json.loads(Path(args.baseline).with_suffix('.report.json').read_text())
@@ -74,20 +81,23 @@ def main():
         if init_errors:
             z0=perturb_latent(z0,args.noise_std,args.seed,key)
             z=z0.clone().requires_grad_(True); optimizer=torch.optim.Adam([z],lr=args.lr)
-            for _ in range(args.steps):
+            for step in range(args.steps):
                 optimizer.zero_grad(set_to_none=True)
                 with torch.no_grad(): indices=model.vq.z_to_idx(z); q=model.vq.idx_to_z_q(indices)
-                # Forward is an actual discrete decode; only its encoder-side gradient is approximated.
-                logits=model.decoder(z+(q-z).detach())
+                alpha=args.relaxation*(1-step/max(args.steps-1,1))
+                logits=model.decoder(relaxed_latent(z,q,alpha))
                 per=F.cross_entropy(logits.float().transpose(1,2),x,reduction='none')
                 ce=(per*mask).sum()/mask.sum().clamp_min(1)
                 loss=error_weighted_loss(per,logits,x,mask,args.error_weight)
                 if not torch.isfinite(loss): raise RuntimeError('Nonfinite latent loss')
                 with torch.no_grad():
-                    err=int(((logits.argmax(-1)!=x)&mask).sum()); candidate_ce=float(ce)
+                    # Only the actual discrete stream may be selected, even while training with relaxed latents.
+                    discrete=logits if alpha==0 else model.decoder(q)
+                    err_tensor,ce_tensor=score(discrete,x,mask)
+                    err=int(err_tensor[0]); candidate_ce=float(ce_tensor[0])
                     if (err,candidate_ce)<(best_errors,best_ce):
                         selected=indices.clone(); best_errors=err; best_ce=candidate_ce
-                        best_text=visible_text(tok,logits[0].argmax(-1)[offset:].tolist(),eos,pad)
+                        best_text=visible_text(tok,discrete[0].argmax(-1)[offset:].tolist(),eos,pad)
                     attempts+=1
                 if best_errors==0: break
                 loss.backward(); torch.nn.utils.clip_grad_norm_([z],1.0); optimizer.step()
@@ -102,7 +112,7 @@ def main():
     report={'examples':len(output),'baseline_exact':sum(r['baseline_exact'] for r in output),
             'initial_exact':sum(r['initial_exact'] for r in output),'selected_exact':sum(r['selected_exact'] for r in output),
             'initial_token_errors':sum(r['initial_token_errors'] for r in output),'selected_token_errors':sum(r['selected_token_errors'] for r in output),
-            'attempts':attempts,'steps':args.steps,'lr':args.lr,'noise_std':args.noise_std,'seed':args.seed,'error_weight':args.error_weight,'seconds':time.perf_counter()-started,
+            'attempts':attempts,'steps':args.steps,'lr':args.lr,'noise_std':args.noise_std,'seed':args.seed,'error_weight':args.error_weight,'relaxation':args.relaxation,'seconds':time.perf_counter()-started,
             'input_sha256':sha256_file(args.input),'codec_sha256':sha256_file(args.checkpoint),
             'scope':'Known-input encoder optimizes continuous latent with STE, projects to discrete indices, and selects by target token errors.',
             'limitations':'Requires original input at encoder, repeated gradient/quantization work, one full VQ stream plus offset metadata. Reused dataset; not generation.'}
