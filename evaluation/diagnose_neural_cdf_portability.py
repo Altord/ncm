@@ -28,11 +28,21 @@ def compare_logits(cpu,gpu,truth):
             'max_abs_logit_delta':float(np.max(np.abs(cpu.astype(np.float64)-gpu.astype(np.float64))))}
 
 
+def rounded_table_comparison(cpu, gpu, truth, step):
+    """Screen rounded logits; exact equality is required by the arithmetic coder."""
+    if step <= 0: raise ValueError('step must be positive')
+    a = cumulative_from_logits(np.rint(np.asarray(cpu, dtype=np.float64) / step) * step)
+    b = cumulative_from_logits(np.rint(np.asarray(gpu, dtype=np.float64) / step) * step)
+    probability = (int(a[truth + 1]) - int(a[truth])) / int(a[-1])
+    return bool(np.array_equal(a, b)), float(-np.log2(probability))
+
+
 @torch.inference_mode()
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for n in ('config','input','checkpoint','training-report','output'): p.add_argument('--'+n,required=True)
     p.add_argument('--limit',type=int,default=12)
+    p.add_argument('--rounded-tables',action='store_true')
     a=p.parse_args(); out=Path(a.output)
     if out.exists(): raise SystemExit('Output exists')
     if a.limit<1: p.error('Invalid limit')
@@ -59,6 +69,8 @@ def main():
     names=('cdf_equal','top1_equal','top8_equal','top16_equal','top64_equal',
            'truth_in_cpu_top1','truth_in_cpu_top8','truth_in_cpu_top16','truth_in_cpu_top64')
     counts={k:0 for k in names}; per_record=[]; maximum=0.0; total=0; start=time.perf_counter()
+    rounded={str(step):{'cdf_equal':0,'ideal_bits':0.0} for step in (0.01,0.1,0.5,1.0)} if a.rounded_tables else {}
+    baseline_ideal_bits=0.0
     for key,truth in rows:
         length=len(truth); cpu_prompt=torch.full((1,64),pad,dtype=torch.long); cpu_pm=torch.zeros((1,64),dtype=torch.bool)
         cpu_valid=torch.tensor([[1]*length+[0]*(256-length)],dtype=torch.bool)
@@ -73,6 +85,12 @@ def main():
             gl=gpu(gpu_prompt,gpu_pm,gpu_context,gpu_valid,query_positions=pos_gpu)[0].float().cpu().numpy()
             for j,position in enumerate(active):
                 result=compare_logits(cl[j],gl[j],truth[position]); maximum=max(maximum,result['max_abs_logit_delta'])
+                if rounded:
+                    raw_cdf=cumulative_from_logits(cl[j]); idx=truth[position]
+                    baseline_ideal_bits-=float(np.log2((raw_cdf[idx+1]-raw_cdf[idx])/raw_cdf[-1]))
+                for step,stats in rounded.items():
+                    equal,bits=rounded_table_comparison(cl[j],gl[j],truth[position],float(step))
+                    stats['cdf_equal']+=equal; stats['ideal_bits']+=bits
                 for name in names: counts[name]+=result[name]; record_counts[name]+=result[name]
                 total+=1; record_total+=1
             vals=torch.tensor([[truth[i] for i in active]],dtype=torch.long)
@@ -81,6 +99,8 @@ def main():
         print(f'Processed {len(per_record)}/{len(rows)}',flush=True)
     result={'examples':len(rows),'tokens':total,'counts':counts,'fractions':{k:v/total for k,v in counts.items()},
             'maximum_absolute_logit_delta':maximum,'seconds':time.perf_counter()-start,'skipped':skipped,
+            'rounded_logit_tables':rounded,
+            'baseline_ideal_bits':baseline_ideal_bits if rounded else None,
             'input_sha256':sha256_file(a.input),'checkpoint_sha256':digest,'per_record':per_record,
             'scope':'Offline CPU/GPU comparison at the same known previous-rank tokens and true lengths, with empty prompt.',
             'limitations':'First-N reused development examples; compares one CPU and one ROCm GPU in this environment, not every platform. True tokens construct offline contexts; neither top-k nor CDF agreement ensures free-running generation quality. No archive is encoded or decoded.'}
