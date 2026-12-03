@@ -39,11 +39,12 @@ def main():
     p.add_argument('--mode',choices=('encode','decode'),required=True)
     for name in ('config','checkpoint','archive','output'): p.add_argument('--'+name,required=True)
     for name in ('input','search','choices'): p.add_argument('--'+name)
+    p.add_argument('--device',default='cuda',choices=('cuda','cpu'))
     a=p.parse_args(); out=Path(a.output); archive=Path(a.archive); report=out.with_suffix('.report.json')
     if out.exists() or report.exists() or (a.mode=='encode' and archive.exists()): raise SystemExit('Output exists')
     if a.mode=='encode' and not all((a.input,a.search,a.choices)): p.error('Encode requires input, search and choices')
-    if not torch.cuda.is_available(): raise SystemExit('GPU unavailable')
-    device=torch.device('cuda'); cfg,model=load_codec(a.config,a.checkpoint,device); tok=load_base_tokenizer(cfg.tokenizer)
+    if a.device=='cuda' and not torch.cuda.is_available(): raise SystemExit('GPU unavailable')
+    device=torch.device(a.device); cfg,model=load_codec(a.config,a.checkpoint,device); tok=load_base_tokenizer(cfg.tokenizer)
     eos,pad=int(tok.eos_token_id),int(tok.pad_token_id); context=int(cfg.model.context_length); levels,widths=layout(model)
     template_widths=expand_widths(levels,widths); checkpoint_hash=sha256_file(a.checkpoint); token_hash=tokenizer_fingerprint(tok)
     if a.mode=='encode':
@@ -98,6 +99,7 @@ def main():
         if pos!=len(blob): raise ValueError('Trailing archive bytes')
         result={'mode':'decode','examples':len(outputs),'checksums_verified':len(outputs),'archive_bytes':len(blob),
                 'archive_sha256':sha256_file(archive),'checkpoint_sha256':checkpoint_hash,
+                'device':a.device,
                 'scope':'Fresh-process VQ reconstruction from archive, stored template, checkpoint and tokenizer only.',
                 'limitations':'Checksum verifies encoded reconstruction, not original source. GPU/software portability is untested; no generation or behavior evaluation.'}
     out.parent.mkdir(parents=True,exist_ok=True)
