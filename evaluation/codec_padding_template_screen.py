@@ -1,5 +1,6 @@
 """Screen deterministic padding templates for 64-level VQ index streams."""
 import argparse
+import hashlib
 import json
 import math
 import time
@@ -44,6 +45,9 @@ def main():
     if len(levels)!=len(widths): raise SystemExit('Invalid codebook layout')
     template=model.encode(torch.full((1,context),pad,device=device,dtype=torch.long))[0].tolist()
     if len(template)!=sum(levels): raise SystemExit('Unexpected template shape')
+    template_widths=[w for count,w in zip(levels,widths) for _ in range(count)]
+    template_blob=pack_codes(template,template_widths)
+    if unpack_codes(template_blob,template_widths)!=template: raise SystemExit('Template packing mismatch')
     rows=[]; started=time.perf_counter(); margins=(0,16,64,context)
     for key,row in source.items():
         saved=search[key]; ids=encode_text(tok,row['target'],True); offset=int(saved.get('offset',0)); end=offset+len(ids)
@@ -72,7 +76,8 @@ def main():
             candidates.append({'margin':margin,'indices':len(selected),'record_bytes':record_bytes,'token_errors':errors,'exact':exact,'text_preserved':decoded==base_text})
         full=candidates[-1]
         if not full['text_preserved'] or full['token_errors']!=base_error: raise SystemExit('Full stream changed')
-        eligible=[c for c in candidates if c['token_errors']<=base_error and (base_text!=row['target'] or c['exact'])]
+        # The full-stream decoded output, not the known target, chooses the shorter stream.
+        eligible=[c for c in candidates if c['text_preserved']]
         selected=min(eligible,key=lambda c:(c['record_bytes'],c['margin']))
         rows.append({'id':key,'baseline_exact':base_text==row['target'],'baseline_token_errors':base_error,
                      'full':full,'selected':selected,'candidates':candidates})
@@ -82,11 +87,13 @@ def main():
             'selected_token_errors':sum(r['selected']['token_errors'] for r in rows),
             'full_indices':sum(r['full']['indices'] for r in rows),'selected_indices':sum(r['selected']['indices'] for r in rows),
             'full_record_bytes':sum(r['full']['record_bytes'] for r in rows),'selected_record_bytes':sum(r['selected']['record_bytes'] for r in rows),
+            'shared_template_bytes':len(template_blob),'shared_template_sha256':hashlib.sha256(template_blob).hexdigest(),
+            'selected_with_template_bytes':sum(r['selected']['record_bytes'] for r in rows)+len(template_blob),
             'margin_counts':{str(m):sum(r['selected']['margin']==m for r in rows) for m in margins},
             'seconds':time.perf_counter()-started,'input_sha256':sha256_file(a.input),'codec_sha256':sha256_file(a.checkpoint),
             'search_sha256':sha256_file(a.search),
-            'scope':'Known-input diagnostic. All 64 levels remain; packed index prefixes are reconstructed using a deterministic all-padding model-encoded template. Selection uses original target to prevent token-error regression.',
-            'limitations':'Reused development set. Template must be reproducible or stored; shared template/model, global framing and tokenizer are excluded. Actual packed prefixes and per-record lengths are measured, but no complete archive or end-to-end timing. Lossy nonexact outputs remain possible; no generator, compilation or behavior test.'}
+            'scope':'Known-input diagnostic. All 64 levels remain; packed index prefixes use a model-encoded all-padding template. Selection compares decoded candidate text with full-stream output, not the target.',
+            'limitations':'Reused development set. Template bytes are included in the selected-with-template figure; model, global framing and tokenizer are excluded. Actual packed prefixes and per-record lengths are measured, but no complete archive or end-to-end timing. Lossy nonexact outputs remain possible; no generator, compilation or behavior test.'}
     out.parent.mkdir(parents=True,exist_ok=True)
     with out.open('x',encoding='utf-8') as f:
         for row in rows: f.write(json.dumps(row)+'\n')
