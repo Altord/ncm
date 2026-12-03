@@ -1,0 +1,74 @@
+"""Screen frozen decoder blends from one known-input VQ stream."""
+import argparse
+import json
+import time
+from pathlib import Path
+
+import torch
+from evaluation.codec_latent_refiner_screen import load_codec
+from evaluation.ensemble_codec_methods import load_rows
+from evaluation.godot_csharp_codec_eval import visible_text
+from models.latent_refiner import make_latent_refiner
+from training.data import encode_text, fixed_sequence, load_base_tokenizer, sha256_file
+
+
+def blend(a, b, weight):
+    if not 0 <= weight <= 1: raise ValueError('Invalid weight')
+    return a * (1 - weight) + b * weight
+
+
+@torch.inference_mode()
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ('config', 'checkpoint', 'adapter', 'input', 'output'): p.add_argument('--'+name, required=True)
+    p.add_argument('--batch-size', type=int, default=8)
+    p.add_argument('--limit', type=int, default=0)
+    a = p.parse_args(); out = Path(a.output); report = out.with_suffix('.report.json')
+    if out.exists() or report.exists(): raise SystemExit('Output exists')
+    if a.batch_size < 1 or a.limit < 0 or not torch.cuda.is_available(): raise SystemExit('Invalid batch size, limit, or no GPU')
+    device = torch.device('cuda'); cfg, model = load_codec(a.config, a.checkpoint, device)
+    state = torch.load(a.adapter, map_location='cpu', weights_only=False)
+    if state['codec_sha256'] != sha256_file(a.checkpoint) or state['config_sha256'] != sha256_file(a.config):
+        raise SystemExit('Adapter checkpoint or config mismatch')
+    adapter = make_latent_refiner(state['width'], state['hidden'], state.get('architecture', 'mlp'), state.get('heads', 4)).to(device)
+    adapter.load_state_dict(state['adapter'], strict=True); adapter.eval()
+    tok=load_base_tokenizer(cfg.tokenizer); pad,eos=int(tok.pad_token_id),int(tok.eos_token_id)
+    context=int(cfg.model.context_length); rows=list(load_rows(a.input).values()); weights=(0.0,0.25,0.5,0.75,1.0)
+    if a.limit: rows=rows[:a.limit]
+    if not rows: raise SystemExit('Empty input')
+    totals={str(w):{'exact':0,'correct_tokens':0,'gained_exact':0,'lost_exact':0} for w in weights}
+    outputs=[]; tokens=0; start=time.perf_counter()
+    for off in range(0,len(rows),a.batch_size):
+        group=rows[off:off+a.batch_size]; packed=[]
+        for row in group:
+            ids=encode_text(tok,row['target'],append_eos=True)
+            if len(ids)>context: raise SystemExit(f'Truncated input: {row["id"]}')
+            packed.append(fixed_sequence(ids,context,pad,eos))
+        x=torch.tensor([v[0] for v in packed],device=device,dtype=torch.long)
+        mask=torch.tensor([v[1] for v in packed],device=device,dtype=torch.bool); tokens+=int(mask.sum())
+        q=model.vq.idx_to_z_q(model.encode(x)); base=model.decoder(q).float(); refined=model.decoder(adapter(q)).float()
+        predictions={str(w):blend(base,refined,w).argmax(-1) for w in weights}
+        for i,row in enumerate(group):
+            results={}; base_exact=None
+            for weight in weights:
+                key=str(weight); pred=predictions[key][i]; exact=visible_text(tok,pred.tolist(),eos,pad)==row['target']
+                if base_exact is None: base_exact=exact
+                stats=totals[key]; stats['exact']+=exact; stats['correct_tokens']+=int(((pred==x[i]) & mask[i]).sum())
+                stats['gained_exact']+=bool(exact and not base_exact); stats['lost_exact']+=bool(base_exact and not exact)
+                results[key]={'exact':exact,'text':visible_text(tok,pred.tolist(),eos,pad)}
+            outputs.append({'id':row['id'],'results':results})
+        print(f'Processed {len(outputs)}/{len(rows)}',flush=True)
+    torch.cuda.synchronize(); elapsed=time.perf_counter()-start
+    for stats in totals.values(): stats['token_accuracy']=stats['correct_tokens']/tokens
+    result={'examples':len(rows),'valid_tokens':tokens,'weights':totals,'seconds':elapsed,
+            'input_sha256':sha256_file(a.input),'codec_sha256':sha256_file(a.checkpoint),'adapter_sha256':sha256_file(a.adapter),
+            'scope':'Known-input frozen codec: one VQ encoding, two decoder passes, fixed logit blends; targets used only for offline scoring.',
+            'limitations':'Reused development sets, not independent selection or generator quality. Weights screened on these labels. No packing, compilation, behavior, or end-to-end speed measurement; representation length unchanged.'}
+    out.parent.mkdir(parents=True,exist_ok=True)
+    with out.open('x',encoding='utf-8') as f:
+        for row in outputs: f.write(json.dumps(row,ensure_ascii=False)+'\n')
+    with report.open('x',encoding='utf-8') as f: json.dump(result,f,indent=2); f.write('\n')
+    print(json.dumps(result,indent=2),flush=True)
+
+
+if __name__=='__main__': main()
