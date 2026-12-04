@@ -9,6 +9,7 @@ import torch
 from evaluation.codec_latent_refiner_screen import load_codec
 from evaluation.codec_padding_template_screen import prefix_codes, prefix_lengths
 from evaluation.codec_levelwise_padding_screen import per_level_prefix
+from evaluation.codec_group_template_screen import index_groups, restore_groups
 from evaluation.ensemble_codec_methods import load_rows
 from evaluation.godot_csharp_codec_eval import _read_varint, _varint, pack_codes, unpack_codes, visible_text
 from evaluation.measure_neural_hierarchy_archive import _take, tokenizer_fingerprint
@@ -56,9 +57,11 @@ def main():
     for name in ('input','search','choices'): p.add_argument('--'+name)
     p.add_argument('--device',default='cuda',choices=('cuda','cpu'))
     p.add_argument('--levelwise',action='store_true',help='Encode NTP2 per-level cut bitmaps')
+    p.add_argument('--grouped',action='store_true',help='Encode NTP3 level and group bitmaps')
     a=p.parse_args(); out=Path(a.output); archive=Path(a.archive); report=out.with_suffix('.report.json')
     if out.exists() or report.exists() or (a.mode=='encode' and archive.exists()): raise SystemExit('Output exists')
     if a.mode=='encode' and not all((a.input,a.search,a.choices)): p.error('Encode requires input, search and choices')
+    if a.levelwise and a.grouped: p.error('Choose one archive format')
     if a.device=='cuda' and not torch.cuda.is_available(): raise SystemExit('GPU unavailable')
     device=torch.device(a.device); cfg,model=load_codec(a.config,a.checkpoint,device); tok=load_base_tokenizer(cfg.tokenizer)
     eos,pad=int(tok.eos_token_id),int(tok.pad_token_id); context=int(cfg.model.context_length); levels,widths=layout(model)
@@ -72,29 +75,49 @@ def main():
             raise SystemExit('Input, codec or choice provenance mismatch')
         template=model.encode(torch.full((1,context),pad,device=device,dtype=torch.long))[0].tolist()
         template_blob=pack_codes(template,template_widths)
-        blob=bytearray((b'NTP2' if a.levelwise else b'NTP1')+bytes.fromhex(checkpoint_hash)+token_hash+_varint(len(template_blob))+template_blob+_varint(len(source)))
+        group_block=int(cmeta['block']) if a.grouped else None
+        if a.grouped and not 1<=group_block<=context: raise ValueError('Invalid group block')
+        blob=bytearray((b'NTP3' if a.grouped else b'NTP2' if a.levelwise else b'NTP1')+bytes.fromhex(checkpoint_hash)+token_hash+_varint(len(template_blob))+template_blob)
+        if a.grouped: blob.extend(_varint(group_block))
+        blob.extend(_varint(len(source)))
         outputs=[]
         for key,row in source.items():
             saved=search[key]; chosen=choices[key]; ids=encode_text(tok,row['target'],True)
-            offset=int(saved.get('offset',0)); margin=int(chosen['global_margin'] if a.levelwise else chosen['selected']['margin']); end=offset+len(ids)
+            offset=int(saved.get('offset',0)); margin=int(chosen['global_margin'] if (a.levelwise or a.grouped) else chosen['selected']['margin']); end=offset+len(ids)
             if offset<0 or end>context or margin<0: raise ValueError('Invalid record bounds')
             prefix=prefix_lengths(levels,context,end,margin); flags=[]
-            if a.levelwise:
+            if a.levelwise or a.grouped:
                 flags=chosen['level_flags']
                 if len(flags)!=len(levels): raise ValueError('Invalid level flags')
                 pack_flags(flags)
                 prefix=per_level_prefix(prefix,prefix_lengths(levels,context,end,0),flags)
             modified,selected=prefix_codes(saved['codes'],template,levels,prefix)
-            widths_record=expand_widths(prefix,widths); payload=pack_codes(selected,widths_record)
+            widths_record=expand_widths(prefix,widths); group_flags=[]; groups=[]
+            if a.grouped:
+                groups=index_groups(levels,prefix,group_block); group_flags=chosen['group_flags']
+                if len(group_flags)!=len(groups): raise ValueError('Invalid group flags')
+                pack_flags(group_flags); sparse_values=[]; sparse_widths=[]; cursor=0
+                for group,flag in zip(groups,group_flags):
+                    if flag:
+                        for index in group: modified[index]=template[index]
+                    else:
+                        sparse_values.extend(selected[cursor:cursor+len(group)]); sparse_widths.extend(widths_record[cursor:cursor+len(group)])
+                    cursor+=len(group)
+                selected=sparse_values; widths_record=sparse_widths
+            payload=pack_codes(selected,widths_record)
             recovered=unpack_codes(payload,widths_record)
+            if a.grouped: recovered=restore_groups(groups,group_flags,template,recovered)
             if restore(recovered,template,levels,prefix)!=modified: raise ValueError('Packed stream mismatch')
             text=visible_text(tok,model.decode(torch.tensor([modified],device=device,dtype=torch.long))[0].argmax(-1)[offset:].tolist(),eos,pad)
             if text!=saved['selected']: raise ValueError(f'Full-stream output not preserved: {key}')
             raw=text.encode('utf-8'); digest=hashlib.sha256(raw).digest()
             blob.extend(_varint(len(ids))+_varint(offset)+_varint(margin))
-            if a.levelwise:
+            if a.levelwise or a.grouped:
                 blob.extend(_varint(int(any(flags))))
                 if any(flags): blob.extend(pack_flags(flags))
+            if a.grouped:
+                blob.extend(_varint(int(any(group_flags))))
+                if any(group_flags): blob.extend(pack_flags(group_flags))
             blob.extend(_varint(len(payload))+payload+digest)
             outputs.append({'index':len(outputs),'id':key,'text':text,'source_exact':text==row['target']})
         archive.parent.mkdir(parents=True,exist_ok=True)
@@ -106,13 +129,18 @@ def main():
                 'limitations':'Output may differ from original source. Shared model/config/tokenizer and outer record IDs are excluded. Known-input searched codes, not generation.'}
     else:
         blob=archive.read_bytes(); pos=4
-        if blob[:4] not in (b'NTP1',b'NTP2'): raise ValueError('Invalid archive magic')
-        levelwise=blob[:4]==b'NTP2'
+        if blob[:4] not in (b'NTP1',b'NTP2',b'NTP3'): raise ValueError('Invalid archive magic')
+        levelwise=blob[:4] in (b'NTP2',b'NTP3'); grouped=blob[:4]==b'NTP3'
         model_id,pos=_take(blob,pos,32); tokenizer_id,pos=_take(blob,pos,32)
         if model_id!=bytes.fromhex(checkpoint_hash) or tokenizer_id!=token_hash: raise ValueError('Model or tokenizer fingerprint differs')
         size,pos=_read_varint(blob,pos); template_blob,pos=_take(blob,pos,size)
         if size!=(sum(template_widths)+7)//8: raise ValueError('Invalid template size')
-        template=unpack_codes(template_blob,template_widths); count,pos=_read_varint(blob,pos); outputs=[]
+        template=unpack_codes(template_blob,template_widths)
+        group_block=None
+        if grouped:
+            group_block,pos=_read_varint(blob,pos)
+            if not 1<=group_block<=context: raise ValueError('Invalid group block')
+        count,pos=_read_varint(blob,pos); outputs=[]
         for i in range(count):
             token_length,pos=_read_varint(blob,pos); offset,pos=_read_varint(blob,pos); margin,pos=_read_varint(blob,pos)
             if not 1<=token_length<=context or offset+token_length>context or margin>context: raise ValueError('Invalid record bounds')
@@ -122,13 +150,27 @@ def main():
                 if flag not in (0,1): raise ValueError('Invalid bitmap flag')
                 if flag:
                     bitmap,pos=_take(blob,pos,(len(levels)+7)//8); flags=unpack_flags(bitmap,len(levels))
-            size,pos=_read_varint(blob,pos)
-            payload,pos=_take(blob,pos,size); digest,pos=_take(blob,pos,32)
             prefix=prefix_lengths(levels,context,offset+token_length,margin)
             if levelwise: prefix=per_level_prefix(prefix,prefix_lengths(levels,context,offset+token_length,0),flags)
             record_widths=expand_widths(prefix,widths)
+            group_flags=[]; groups=[]
+            if grouped:
+                groups=index_groups(levels,prefix,group_block); group_mode,pos=_read_varint(blob,pos)
+                if group_mode not in (0,1): raise ValueError('Invalid group mode')
+                group_flags=[False]*len(groups)
+                if group_mode:
+                    bitmap,pos=_take(blob,pos,(len(groups)+7)//8); group_flags=unpack_flags(bitmap,len(groups))
+                sparse_widths=[]; cursor=0
+                for group,flag in zip(groups,group_flags):
+                    if not flag: sparse_widths.extend(record_widths[cursor:cursor+len(group)])
+                    cursor+=len(group)
+                record_widths=sparse_widths
+            size,pos=_read_varint(blob,pos)
+            payload,pos=_take(blob,pos,size); digest,pos=_take(blob,pos,32)
             if size!=(sum(record_widths)+7)//8: raise ValueError('Invalid packed prefix size')
-            codes=restore(unpack_codes(payload,record_widths),template,levels,prefix)
+            values=unpack_codes(payload,record_widths)
+            if grouped: values=restore_groups(groups,group_flags,template,values)
+            codes=restore(values,template,levels,prefix)
             text=visible_text(tok,model.decode(torch.tensor([codes],device=device,dtype=torch.long))[0].argmax(-1)[offset:].tolist(),eos,pad)
             if hashlib.sha256(text.encode('utf-8')).digest()!=digest: raise ValueError(f'Decoded text checksum mismatch: {i}')
             outputs.append({'index':i,'text':text})

@@ -25,6 +25,19 @@ def index_groups(levels,prefix,block):
     return groups
 
 
+def restore_groups(groups,removed,template,values):
+    if len(groups)!=len(removed): raise ValueError('Invalid group flags')
+    result=[]; cursor=0
+    for group,flag in zip(groups,removed):
+        for index in group:
+            if flag: result.append(template[index])
+            else:
+                if cursor>=len(values): raise ValueError('Truncated group values')
+                result.append(values[cursor]); cursor+=1
+    if cursor!=len(values): raise ValueError('Extra group values')
+    return result
+
+
 @torch.inference_mode()
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -53,7 +66,7 @@ def main():
         prefix=per_level_prefix(prefix_lengths(levels,context,end,margin),prefix_lengths(levels,context,end,0),flags)
         current,_=prefix_codes(saved['codes'],template,levels,prefix); groups=index_groups(levels,prefix,a.block)
         rows.append({'id':key,'baseline':saved['selected'],'target':row['target'],'offset':offset,'codes':current,
-                     'prefix':prefix,'groups':groups,'cursor':0,'removed':[False]*len(groups)})
+                     'global_margin':margin,'level_flags':flags,'prefix':prefix,'groups':groups,'cursor':0,'removed':[False]*len(groups)})
     while True:
         active=[r for r in rows if r['cursor']<len(r['groups'])][:a.batch_size]
         if not active: break
@@ -81,22 +94,27 @@ def main():
         bitmap=pack_codes([int(v) for v in row['removed']],[1]*len(row['removed']))
         if unpack_codes(sparse,sparse_widths)!=sparse_values or unpack_codes(bitmap,[1]*len(row['removed']))!=[int(v) for v in row['removed']]:
             raise SystemExit('Group packing mismatch')
+        if restore_groups(row['groups'],row['removed'],template,sparse_values)!=dense_values:
+            raise SystemExit('Group index restoration mismatch')
         old_cost=len(_varint(len(dense)))+len(dense)
         sparse_cost=1+len(bitmap)+len(_varint(len(sparse)))+len(sparse)
         dense_cost=1+old_cost
         selected_sparse=bool(any(row['removed']) and sparse_cost<dense_cost)
         delta=min(sparse_cost,dense_cost)-old_cost; total_delta+=delta
         output.append({'id':row['id'],'text_preserved':True,'source_exact':final==row['target'],
+                       'global_margin':row['global_margin'],'level_flags':row['level_flags'],
+                       'group_flags':[int(v) for v in row['removed']] if selected_sparse else [0]*len(row['removed']),
                        'groups':len(row['groups']),'removed_groups':sum(row['removed']) if selected_sparse else 0,
                        'dense_indices':len(dense_values),'stored_indices':len(sparse_values) if selected_sparse else len(dense_values),
                        'sparse_selected':selected_sparse,'record_delta_bytes':delta})
-    torch.cuda.synchronize(); candidate_size=actual_size+total_delta
+    torch.cuda.synchronize(); candidate_size=actual_size+total_delta+len(_varint(a.block))
     result={'examples':len(output),'text_preserved':sum(r['text_preserved'] for r in output),'source_exact':sum(r['source_exact'] for r in output),
             'baseline_indices':sum(r['dense_indices'] for r in output),'selected_indices':sum(r['stored_indices'] for r in output),
             'sparse_selected':sum(r['sparse_selected'] for r in output),'baseline_archive_bytes':actual_size,
             'candidate_archive_bytes':candidate_size,'best_with_global_fallback_bytes':min(actual_size,candidate_size),
             'block':a.block,'batch_size':a.batch_size,'decoder_batches':batches,'candidate_checks':checks,
             'seconds':time.perf_counter()-start,'input_sha256':sha256_file(a.input),'codec_sha256':sha256_file(a.checkpoint),
+            'template_sha256':hashlib.sha256(template_blob).hexdigest(),
             'search_sha256':sha256_file(a.search),'choices_sha256':sha256_file(a.choices),'archive_sha256':sha256_file(a.archive),
             'scope':'Greedy source-independent selection compares decoded text with the saved full-stream reconstruction, replacing entire retained groups by the stored VQ padding template.',
             'limitations':'Previously inspected data; greedy search, sampled block size. No full new archive written; sizes include existing archive, mode and group bitmaps but exclude model/tokenizer and outer record IDs. Retained payloads and bitmaps are packed and unpacked; no independent full decode or generation test.'}
