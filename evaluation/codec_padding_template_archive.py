@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 from evaluation.codec_latent_refiner_screen import load_codec
 from evaluation.codec_padding_template_screen import prefix_codes, prefix_lengths
+from evaluation.codec_levelwise_padding_screen import per_level_prefix
 from evaluation.ensemble_codec_methods import load_rows
 from evaluation.godot_csharp_codec_eval import _read_varint, _varint, pack_codes, unpack_codes, visible_text
 from evaluation.measure_neural_hierarchy_archive import _take, tokenizer_fingerprint
@@ -33,6 +34,20 @@ def restore(prefix_values,template,levels,prefix):
     return output
 
 
+def pack_flags(flags):
+    result=bytearray((len(flags)+7)//8)
+    for i,flag in enumerate(flags):
+        if flag not in (0,1,False,True): raise ValueError('Invalid level flag')
+        if flag: result[i//8] |= 1 << (i%8)
+    return bytes(result)
+
+
+def unpack_flags(blob,count):
+    if len(blob)!=(count+7)//8: raise ValueError('Invalid level bitmap length')
+    if count%8 and blob[-1] >> (count%8): raise ValueError('Nonzero unused level flags')
+    return [bool(blob[i//8] & (1 << (i%8))) for i in range(count)]
+
+
 @torch.inference_mode()
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -40,6 +55,7 @@ def main():
     for name in ('config','checkpoint','archive','output'): p.add_argument('--'+name,required=True)
     for name in ('input','search','choices'): p.add_argument('--'+name)
     p.add_argument('--device',default='cuda',choices=('cuda','cpu'))
+    p.add_argument('--levelwise',action='store_true',help='Encode NTP2 per-level cut bitmaps')
     a=p.parse_args(); out=Path(a.output); archive=Path(a.archive); report=out.with_suffix('.report.json')
     if out.exists() or report.exists() or (a.mode=='encode' and archive.exists()): raise SystemExit('Output exists')
     if a.mode=='encode' and not all((a.input,a.search,a.choices)): p.error('Encode requires input, search and choices')
@@ -56,20 +72,30 @@ def main():
             raise SystemExit('Input, codec or choice provenance mismatch')
         template=model.encode(torch.full((1,context),pad,device=device,dtype=torch.long))[0].tolist()
         template_blob=pack_codes(template,template_widths)
-        blob=bytearray(b'NTP1'+bytes.fromhex(checkpoint_hash)+token_hash+_varint(len(template_blob))+template_blob+_varint(len(source)))
+        blob=bytearray((b'NTP2' if a.levelwise else b'NTP1')+bytes.fromhex(checkpoint_hash)+token_hash+_varint(len(template_blob))+template_blob+_varint(len(source)))
         outputs=[]
         for key,row in source.items():
-            saved=search[key]; chosen=choices[key]['selected']; ids=encode_text(tok,row['target'],True)
-            offset=int(saved.get('offset',0)); margin=int(chosen['margin']); end=offset+len(ids)
+            saved=search[key]; chosen=choices[key]; ids=encode_text(tok,row['target'],True)
+            offset=int(saved.get('offset',0)); margin=int(chosen['global_margin'] if a.levelwise else chosen['selected']['margin']); end=offset+len(ids)
             if offset<0 or end>context or margin<0: raise ValueError('Invalid record bounds')
-            prefix=prefix_lengths(levels,context,end,margin); modified,selected=prefix_codes(saved['codes'],template,levels,prefix)
+            prefix=prefix_lengths(levels,context,end,margin); flags=[]
+            if a.levelwise:
+                flags=chosen['level_flags']
+                if len(flags)!=len(levels): raise ValueError('Invalid level flags')
+                pack_flags(flags)
+                prefix=per_level_prefix(prefix,prefix_lengths(levels,context,end,0),flags)
+            modified,selected=prefix_codes(saved['codes'],template,levels,prefix)
             widths_record=expand_widths(prefix,widths); payload=pack_codes(selected,widths_record)
             recovered=unpack_codes(payload,widths_record)
             if restore(recovered,template,levels,prefix)!=modified: raise ValueError('Packed stream mismatch')
             text=visible_text(tok,model.decode(torch.tensor([modified],device=device,dtype=torch.long))[0].argmax(-1)[offset:].tolist(),eos,pad)
             if text!=saved['selected']: raise ValueError(f'Full-stream output not preserved: {key}')
             raw=text.encode('utf-8'); digest=hashlib.sha256(raw).digest()
-            blob.extend(_varint(len(ids))+_varint(offset)+_varint(margin)+_varint(len(payload))+payload+digest)
+            blob.extend(_varint(len(ids))+_varint(offset)+_varint(margin))
+            if a.levelwise:
+                blob.extend(_varint(int(any(flags))))
+                if any(flags): blob.extend(pack_flags(flags))
+            blob.extend(_varint(len(payload))+payload+digest)
             outputs.append({'index':len(outputs),'id':key,'text':text,'source_exact':text==row['target']})
         archive.parent.mkdir(parents=True,exist_ok=True)
         with archive.open('xb') as f: f.write(blob)
@@ -80,17 +106,27 @@ def main():
                 'limitations':'Output may differ from original source. Shared model/config/tokenizer and outer record IDs are excluded. Known-input searched codes, not generation.'}
     else:
         blob=archive.read_bytes(); pos=4
-        if blob[:4]!=b'NTP1': raise ValueError('Invalid archive magic')
+        if blob[:4] not in (b'NTP1',b'NTP2'): raise ValueError('Invalid archive magic')
+        levelwise=blob[:4]==b'NTP2'
         model_id,pos=_take(blob,pos,32); tokenizer_id,pos=_take(blob,pos,32)
         if model_id!=bytes.fromhex(checkpoint_hash) or tokenizer_id!=token_hash: raise ValueError('Model or tokenizer fingerprint differs')
         size,pos=_read_varint(blob,pos); template_blob,pos=_take(blob,pos,size)
         if size!=(sum(template_widths)+7)//8: raise ValueError('Invalid template size')
         template=unpack_codes(template_blob,template_widths); count,pos=_read_varint(blob,pos); outputs=[]
         for i in range(count):
-            token_length,pos=_read_varint(blob,pos); offset,pos=_read_varint(blob,pos); margin,pos=_read_varint(blob,pos); size,pos=_read_varint(blob,pos)
+            token_length,pos=_read_varint(blob,pos); offset,pos=_read_varint(blob,pos); margin,pos=_read_varint(blob,pos)
             if not 1<=token_length<=context or offset+token_length>context or margin>context: raise ValueError('Invalid record bounds')
+            flags=[False]*len(levels)
+            if levelwise:
+                flag,pos=_read_varint(blob,pos)
+                if flag not in (0,1): raise ValueError('Invalid bitmap flag')
+                if flag:
+                    bitmap,pos=_take(blob,pos,(len(levels)+7)//8); flags=unpack_flags(bitmap,len(levels))
+            size,pos=_read_varint(blob,pos)
             payload,pos=_take(blob,pos,size); digest,pos=_take(blob,pos,32)
-            prefix=prefix_lengths(levels,context,offset+token_length,margin); record_widths=expand_widths(prefix,widths)
+            prefix=prefix_lengths(levels,context,offset+token_length,margin)
+            if levelwise: prefix=per_level_prefix(prefix,prefix_lengths(levels,context,offset+token_length,0),flags)
+            record_widths=expand_widths(prefix,widths)
             if size!=(sum(record_widths)+7)//8: raise ValueError('Invalid packed prefix size')
             codes=restore(unpack_codes(payload,record_widths),template,levels,prefix)
             text=visible_text(tok,model.decode(torch.tensor([codes],device=device,dtype=torch.long))[0].argmax(-1)[offset:].tolist(),eos,pad)
