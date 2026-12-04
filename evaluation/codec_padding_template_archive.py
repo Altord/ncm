@@ -11,7 +11,7 @@ from evaluation.codec_padding_template_screen import prefix_codes, prefix_length
 from evaluation.codec_levelwise_padding_screen import per_level_prefix
 from evaluation.codec_group_template_screen import index_groups, restore_groups
 from evaluation.ensemble_codec_methods import load_rows
-from evaluation.godot_csharp_codec_eval import _read_varint, _varint, pack_codes, unpack_codes, visible_text
+from evaluation.godot_csharp_codec_eval import _read_varint, _varint, pack_codes, unpack_codes, visible_text, exact_residual, apply_exact_residual
 from evaluation.measure_neural_hierarchy_archive import _take, tokenizer_fingerprint
 from training.data import encode_text, load_base_tokenizer, sha256_file
 
@@ -58,10 +58,12 @@ def main():
     p.add_argument('--device',default='cuda',choices=('cuda','cpu'))
     p.add_argument('--levelwise',action='store_true',help='Encode NTP2 per-level cut bitmaps')
     p.add_argument('--grouped',action='store_true',help='Encode NTP3 level and group bitmaps')
+    p.add_argument('--exact',action='store_true',help='Add known-source token corrections and source checksums (NTP4)')
     a=p.parse_args(); out=Path(a.output); archive=Path(a.archive); report=out.with_suffix('.report.json')
     if out.exists() or report.exists() or (a.mode=='encode' and archive.exists()): raise SystemExit('Output exists')
     if a.mode=='encode' and not all((a.input,a.search,a.choices)): p.error('Encode requires input, search and choices')
     if a.levelwise and a.grouped: p.error('Choose one archive format')
+    if a.exact and (a.mode!='encode' or not a.grouped): p.error('Exact mode requires grouped encoding')
     if a.device=='cuda' and not torch.cuda.is_available(): raise SystemExit('GPU unavailable')
     device=torch.device(a.device); cfg,model=load_codec(a.config,a.checkpoint,device); tok=load_base_tokenizer(cfg.tokenizer)
     eos,pad=int(tok.eos_token_id),int(tok.pad_token_id); context=int(cfg.model.context_length); levels,widths=layout(model)
@@ -77,10 +79,10 @@ def main():
         template_blob=pack_codes(template,template_widths)
         group_block=int(cmeta['block']) if a.grouped else None
         if a.grouped and not 1<=group_block<=context: raise ValueError('Invalid group block')
-        blob=bytearray((b'NTP3' if a.grouped else b'NTP2' if a.levelwise else b'NTP1')+bytes.fromhex(checkpoint_hash)+token_hash+_varint(len(template_blob))+template_blob)
+        blob=bytearray((b'NTP4' if a.exact else b'NTP3' if a.grouped else b'NTP2' if a.levelwise else b'NTP1')+bytes.fromhex(checkpoint_hash)+token_hash+_varint(len(template_blob))+template_blob)
         if a.grouped: blob.extend(_varint(group_block))
         blob.extend(_varint(len(source)))
-        outputs=[]
+        outputs=[]; correction_bytes=0; corrected_tokens=0
         for key,row in source.items():
             saved=search[key]; chosen=choices[key]; ids=encode_text(tok,row['target'],True)
             offset=int(saved.get('offset',0)); margin=int(chosen['global_margin'] if (a.levelwise or a.grouped) else chosen['selected']['margin']); end=offset+len(ids)
@@ -108,7 +110,8 @@ def main():
             recovered=unpack_codes(payload,widths_record)
             if a.grouped: recovered=restore_groups(groups,group_flags,template,recovered)
             if restore(recovered,template,levels,prefix)!=modified: raise ValueError('Packed stream mismatch')
-            text=visible_text(tok,model.decode(torch.tensor([modified],device=device,dtype=torch.long))[0].argmax(-1)[offset:].tolist(),eos,pad)
+            predicted=model.decode(torch.tensor([modified],device=device,dtype=torch.long))[0].argmax(-1)[offset:].tolist()
+            text=visible_text(tok,predicted,eos,pad)
             if text!=saved['selected']: raise ValueError(f'Full-stream output not preserved: {key}')
             raw=text.encode('utf-8'); digest=hashlib.sha256(raw).digest()
             blob.extend(_varint(len(ids))+_varint(offset)+_varint(margin))
@@ -119,18 +122,25 @@ def main():
                 blob.extend(_varint(int(any(group_flags))))
                 if any(group_flags): blob.extend(pack_flags(group_flags))
             blob.extend(_varint(len(payload))+payload+digest)
+            if a.exact:
+                correction=exact_residual(ids,predicted[:len(ids)])
+                restored=apply_exact_residual(predicted[:len(ids)],correction)
+                if restored!=ids or visible_text(tok,restored,eos,pad)!=row['target']: raise ValueError(f'Tokenizer cannot exactly restore source: {key}')
+                blob.extend(_varint(len(correction))+correction+hashlib.sha256(row['target'].encode('utf-8')).digest())
+                correction_bytes+=len(correction); corrected_tokens+=sum(x!=y for x,y in zip(ids,predicted))
             outputs.append({'index':len(outputs),'id':key,'text':text,'source_exact':text==row['target']})
         archive.parent.mkdir(parents=True,exist_ok=True)
         with archive.open('xb') as f: f.write(blob)
         result={'mode':'encode','examples':len(outputs),'archive_bytes':len(blob),'template_bytes':len(template_blob),
-                'source_exact':sum(r['source_exact'] for r in outputs),'archive_sha256':sha256_file(archive),
+                'source_exact':sum(r['source_exact'] for r in outputs),'restored_source_exact':len(outputs) if a.exact else None,'archive_sha256':sha256_file(archive),
                 'input_sha256':sha256_file(a.input),'search_sha256':sha256_file(a.search),
-                'scope':'One shared stored padding template and per-record packed index prefixes; each chosen output is verified against the full-stream decoded text.',
-                'limitations':'Output may differ from original source. Shared model/config/tokenizer and outer record IDs are excluded. Known-input searched codes, not generation.'}
+                'exact_source_corrections':a.exact,'correction_bytes':correction_bytes,'corrected_tokens':corrected_tokens,
+                'scope':'One shared stored padding template and per-record packed index prefixes; exact mode adds corrections and original-source checksums.',
+                'limitations':'Without exact corrections outputs may differ from original source. Corrections require the known original at encoding. Shared model/config/tokenizer and outer record IDs are excluded. Not generation.'}
     else:
         blob=archive.read_bytes(); pos=4
-        if blob[:4] not in (b'NTP1',b'NTP2',b'NTP3'): raise ValueError('Invalid archive magic')
-        levelwise=blob[:4] in (b'NTP2',b'NTP3'); grouped=blob[:4]==b'NTP3'
+        if blob[:4] not in (b'NTP1',b'NTP2',b'NTP3',b'NTP4'): raise ValueError('Invalid archive magic')
+        exact=blob[:4]==b'NTP4'; levelwise=blob[:4] in (b'NTP2',b'NTP3',b'NTP4'); grouped=blob[:4] in (b'NTP3',b'NTP4')
         model_id,pos=_take(blob,pos,32); tokenizer_id,pos=_take(blob,pos,32)
         if model_id!=bytes.fromhex(checkpoint_hash) or tokenizer_id!=token_hash: raise ValueError('Model or tokenizer fingerprint differs')
         size,pos=_read_varint(blob,pos); template_blob,pos=_take(blob,pos,size)
@@ -167,19 +177,26 @@ def main():
                 record_widths=sparse_widths
             size,pos=_read_varint(blob,pos)
             payload,pos=_take(blob,pos,size); digest,pos=_take(blob,pos,32)
+            correction=source_digest=None
+            if exact:
+                correction_size,pos=_read_varint(blob,pos); correction,pos=_take(blob,pos,correction_size); source_digest,pos=_take(blob,pos,32)
             if size!=(sum(record_widths)+7)//8: raise ValueError('Invalid packed prefix size')
             values=unpack_codes(payload,record_widths)
             if grouped: values=restore_groups(groups,group_flags,template,values)
             codes=restore(values,template,levels,prefix)
-            text=visible_text(tok,model.decode(torch.tensor([codes],device=device,dtype=torch.long))[0].argmax(-1)[offset:].tolist(),eos,pad)
+            predicted=model.decode(torch.tensor([codes],device=device,dtype=torch.long))[0].argmax(-1)[offset:].tolist()
+            text=visible_text(tok,predicted,eos,pad)
             if hashlib.sha256(text.encode('utf-8')).digest()!=digest: raise ValueError(f'Decoded text checksum mismatch: {i}')
+            if exact:
+                text=visible_text(tok,apply_exact_residual(predicted[:token_length],correction),eos,pad)
+                if hashlib.sha256(text.encode('utf-8')).digest()!=source_digest: raise ValueError(f'Corrected source checksum mismatch: {i}')
             outputs.append({'index':i,'text':text})
         if pos!=len(blob): raise ValueError('Trailing archive bytes')
         result={'mode':'decode','examples':len(outputs),'checksums_verified':len(outputs),'archive_bytes':len(blob),
                 'archive_sha256':sha256_file(archive),'checkpoint_sha256':checkpoint_hash,
-                'device':a.device,
-                'scope':'Fresh-process VQ reconstruction from archive, stored template, checkpoint and tokenizer only.',
-                'limitations':'Checksum verifies encoded reconstruction, not original source. GPU/software portability is untested; no generation or behavior evaluation.'}
+                'device':a.device,'exact_source_corrections':exact,
+                'scope':'Fresh-process VQ reconstruction from archive, stored template, checkpoint and tokenizer; exact mode applies stored source corrections.',
+                'limitations':'Exact mode verifies a stored source checksum but requires source-derived corrections at encoding. GPU/software portability beyond this environment is untested; no generation or behavior evaluation.'}
     out.parent.mkdir(parents=True,exist_ok=True)
     with out.open('x',encoding='utf-8') as f:
         for row in outputs: f.write(json.dumps(row,ensure_ascii=False)+'\n')
