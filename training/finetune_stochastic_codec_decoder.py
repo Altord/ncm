@@ -1,6 +1,7 @@
 """Fine-tune a frozen encoder/codebook decoder on deterministic and sampled codes."""
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 import torch
@@ -9,6 +10,20 @@ from omegaconf import OmegaConf
 from evaluation.codec_latent_refiner_screen import load_codec
 from training.data import sha256_file
 from training.engine import make_loader, seed_all
+
+
+def decoder_token_loss(per_token, mask, hard_mix=0.0, hard_k=2):
+    """Mix ordinary mean CE with each nonempty record's hardest token losses."""
+    if per_token.shape!=mask.shape or per_token.ndim!=2: raise ValueError('Expected matching batch-by-token arrays')
+    if not math.isfinite(hard_mix) or not 0<=hard_mix<=1 or hard_k<1: raise ValueError('Invalid hard-token settings')
+    mask=mask.bool(); base=(per_token*mask).sum()/mask.sum().clamp_min(1)
+    if hard_mix==0: return base
+    valid_rows=mask.any(dim=1)
+    if not valid_rows.any(): return base
+    top=per_token.masked_fill(~mask,float('-inf')).topk(min(hard_k,per_token.shape[1]),dim=1).values
+    valid_top=torch.isfinite(top); safe=torch.where(valid_top,top,torch.zeros_like(top))
+    hard=(safe.sum(dim=1)/valid_top.sum(dim=1).clamp_min(1))[valid_rows].mean()
+    return (1-hard_mix)*base+hard_mix*hard
 
 
 def validate(model, loader, device):
@@ -31,9 +46,12 @@ def main():
     p.add_argument('--batch-size',type=int,default=8); p.add_argument('--lr',type=float,default=1e-5)
     p.add_argument('--temperature',type=float,default=.05); p.add_argument('--top-k',type=int,default=2)
     p.add_argument('--deterministic-only',action='store_true')
+    p.add_argument('--hard-token-mix',type=float,default=0.0)
+    p.add_argument('--hard-token-k',type=int,default=2)
     p.add_argument('--search-proposals',type=int,default=0, help='Select from this many stochastic codes using training-token CE')
     p.add_argument('--validate-every',type=int,default=250); p.add_argument('--seed',type=int,default=42)
     args = p.parse_args(); out = Path(args.output)
+    if not math.isfinite(args.hard_token_mix) or not 0<=args.hard_token_mix<=1 or args.hard_token_k<1: p.error('Invalid hard-token settings')
     if min(args.steps,args.batch_size,args.top_k,args.validate_every) < 1 or args.lr <= 0 or args.temperature <= 0 or args.search_proposals < 0 or (args.deterministic_only and args.search_proposals): p.error('Invalid settings')
     if out.exists(): raise SystemExit('Output exists')
     device = torch.device(args.device)
@@ -47,6 +65,7 @@ def main():
     model.decoder.requires_grad_(True)
     training_description = (f'decoder-only best-of-{args.search_proposals} stochastic codes' if args.search_proposals else
                             'decoder-only deterministic codes' if args.deterministic_only else 'decoder-only alternating stochastic codes')
+    if args.hard_token_mix: training_description += f'; hard-token mix={args.hard_token_mix}, k={args.hard_token_k}'
     optimizer = torch.optim.AdamW(model.decoder.parameters(),lr=args.lr)
     baseline = validate(model,validation,device); best = baseline['token_accuracy']; best_step = 0
     print(json.dumps({'step':0,'validation':baseline}),flush=True)
@@ -81,7 +100,7 @@ def main():
         optimizer.zero_grad(set_to_none=True)
         logits = model.decoder(q)
         ce = F.cross_entropy(logits.float().transpose(1,2),x,reduction='none')
-        loss = (ce*mask).sum()/mask.sum().clamp_min(1)
+        loss = decoder_token_loss(ce,mask,args.hard_token_mix,args.hard_token_k)
         if not torch.isfinite(loss): raise RuntimeError('Nonfinite decoder loss')
         loss.backward(); torch.nn.utils.clip_grad_norm_(model.decoder.parameters(),1.0); optimizer.step()
         if step % args.validate_every == 0 or step == args.steps:
