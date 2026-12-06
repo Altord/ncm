@@ -25,7 +25,7 @@ while :; do
   set +e
   timeout --signal=TERM --kill-after=30 1800 "$hermes" chat \
     --provider "$provider" -m "$model" --in "$root" \
-    --oneshot --max-turns 25 --query-file "$root/docs/NCM_HERMES_AUTONOMOUS_MISSION.md" \
+    --oneshot --max-turns 60 --query-file "$root/docs/NCM_HERMES_AUTONOMOUS_MISSION.md" \
     2>&1 | tee "$log"
   result=${PIPESTATUS[0]}
   set -e
